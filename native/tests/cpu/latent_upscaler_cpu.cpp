@@ -327,8 +327,8 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   std::vector<float> abuf;
   engine::inpaint::CanvasMedia cm{};
   engine::resolve_render_audio(ea, pa, false, abuf, cm, 73, true);
-  require(pa.audio_mode == engine::AudioMode::locked_latent,
-          "resume_step>0 + audio latent defaults to locked_latent");
+  require(pa.audio_mode == engine::AudioMode::generate,
+          "resume_step>0 + audio latent defaults to generate");
 
   pa.audio_mode = engine::AudioMode::generate;
   pa.resume_step = 3;
@@ -350,9 +350,13 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   engine::resolve_render_audio(ea, pa, true, abuf, cm, 73, true);
   require(pa.audio_mode == engine::AudioMode::locked_latent, "explicit forced + audio latent locks audio");
 
+  require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refine, engine::AudioMode::generate, true) ==
+              engine::AudioMode::locked_latent,
+          "refine stage2 locks finished stage1 generated audio");
+  require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::split, engine::AudioMode::generate, true) ==
+              engine::AudioMode::generate,
+          "split stage2 continues generated audio along stage1 trajectory");
   for (model::LatentUpscaleMode mode : {model::LatentUpscaleMode::split, model::LatentUpscaleMode::refine}) {
-    require(models::h3::stage2_audio_mode(mode, engine::AudioMode::generate, true) == engine::AudioMode::locked_latent,
-            "stage2 locks generated audio in split and refine modes");
     require(models::h3::stage2_audio_mode(mode, engine::AudioMode::generate, false) == engine::AudioMode::generate,
             "stage2 keeps generate when stage1 produced no audio latent");
     require(models::h3::stage2_audio_mode(mode, engine::AudioMode::forced, true) == engine::AudioMode::forced,
@@ -372,63 +376,141 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
     const auto mo62 = model::parse(engine::parse(v62));
     const model::StepHead head{};
     const auto plan62 = models::h3::plan_two_stage_schedule(mo62, head);
-    require(plan62.stage2_knots.size() == 3, "6+2 stage2 has 2 steps");
+    require(plan62.stage1_stop_after_step == 6 && plan62.stage2_knots.size() == 3, "6+2 stage2 has 2 steps");
 
     constexpr int k_w = 128, k_h = 128, k_frames = 73, k_text = 8;
-    tela_inputs s2_in{};
-    s2_in.width = k_w;
-    s2_in.height = k_h;
-    s2_in.frames = k_frames;
-    s2_in.seed = 43;
-    s2_in.prompt = "split stage2 audio lock";
+    tela_inputs s1_in{};
+    s1_in.width = k_w;
+    s1_in.height = k_h;
+    s1_in.frames = k_frames;
+    s1_in.seed = 42;
+    s1_in.prompt = "split stage2 audio carry";
 
+    engine::PackSettings s1_pack{};
+    s1_pack.knots = plan62.stage1_knots;
+    s1_pack.sampler = model::Sampler::lcm;
+    s1_pack.audio_mode = engine::AudioMode::generate;
+
+    const engine::Geometry g_s1 = engine::geometry(s1_in, s1_pack);
+    const std::size_t v_floats =
+        std::size_t(model::latent_channels) * g_s1.video_t * (g_s1.height / 16) * (g_s1.width / 16);
+    const std::size_t a_floats = std::size_t(model::audio_in) * model::audio_streams * g_s1.audio_t;
+
+    engine::Encoded enc_s1{};
+    enc_s1.prompt.tags.assign(k_text, 1);
+    enc_s1.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+    const model::Request s1_req = engine::pack(enc_s1, s1_in, s1_pack);
+    require(s1_req.step_noise_audio.size() == 7, "8-step lcm stage1 has 7 step_noise_audio buffers");
+
+    std::vector<float> s1_audio_state(a_floats);
+    for (std::size_t i = 0; i < a_floats; ++i) s1_audio_state[i] = float(int(i % 23) - 11) * 0.125f;
+
+    tela_inputs s2_in = s1_in;
+    s2_in.seed = s1_in.seed + 1;
     engine::PackSettings s2_pack{};
     s2_pack.knots = plan62.stage2_knots;
+    s2_pack.sampler = model::Sampler::lcm;
     s2_pack.denoise = 1.0f;
     s2_pack.resume_step = 0;
     s2_pack.audio_mode = models::h3::stage2_audio_mode(mo62.latent_upscaler.mode, engine::AudioMode::generate, true);
-    require(s2_pack.audio_mode == engine::AudioMode::locked_latent, "6+2 stage2 locks audio");
+    require(s2_pack.audio_mode == engine::AudioMode::generate, "6+2 stage2 keeps generate audio mode");
 
-    const engine::Geometry g_s2 = engine::geometry(s2_in, s2_pack);
-    const std::size_t v_floats =
-        std::size_t(model::latent_channels) * g_s2.video_t * (g_s2.height / 16) * (g_s2.width / 16);
-    const std::size_t a_floats = std::size_t(model::audio_in) * model::audio_streams * g_s2.audio_t;
+    engine::Encoded enc_s2 = enc_s1;
+    enc_s2.canvas.t = g_s1.video_t;
+    enc_s2.canvas.h = g_s1.height / 16;
+    enc_s2.canvas.w = g_s1.width / 16;
+    enc_s2.canvas.latent.assign(v_floats, 0.25f);
 
-    engine::Encoded enc{};
-    enc.prompt.tags.assign(k_text, 1);
-    enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
-    enc.canvas.t = g_s2.video_t;
-    enc.canvas.h = g_s2.height / 16;
-    enc.canvas.w = g_s2.width / 16;
-    enc.canvas.latent.assign(v_floats, 0.25f);
-    enc.canvas.audio_t = g_s2.audio_t;
-    enc.canvas.audio_latent.resize(a_floats);
-    for (std::size_t i = 0; i < a_floats; ++i) enc.canvas.audio_latent[i] = float(int(i % 19) - 9) * 0.1f;
+    model::Request req = engine::pack(enc_s2, s2_in, s2_pack);
+    require(req.mask_audio.empty(), "split stage2 leaves mask_audio empty for continuous denoising");
+    require(req.audio != s1_audio_state, "packed stage2 audio starts from fresh seed+1 before carry");
+    require(req.step_noise_audio.size() == 1 && req.step_noise_audio[0] != s1_req.step_noise_audio[6],
+            "packed stage2 step_noise_audio starts from seed+1 before carry");
 
-    const model::Request req = engine::pack(enc, s2_in, s2_pack);
-    require(req.mask_audio.size() == a_floats &&
-                std::all_of(req.mask_audio.begin(), req.mask_audio.end(), [](float m) { return m == 0.f; }),
-            "split stage2 pack pins all audio floats with mask_audio == 0");
-    for (std::size_t i = 0; i < a_floats; ++i) {
-      const float want = enc.canvas.audio_latent[i] * req.audio_scale;
-      require(std::abs(req.clean_audio[i] - want) < 1e-5f, "split stage2 clean_audio scaled cleanly");
-    }
+    std::vector<float> state_copy = s1_audio_state;
+    std::vector<std::vector<float>> noise_copy = s1_req.step_noise_audio;
+    models::h3::apply_split_audio_carry(mo62.latent_upscaler.mode, s2_pack.audio_mode, plan62.stage1_stop_after_step,
+                                        state_copy, noise_copy, req);
+    require(req.audio == s1_audio_state, "split stage2 carries exact stage1 audio_state without re-noising");
+    require(req.step_noise_audio[0] == s1_req.step_noise_audio[6],
+            "split stage2 slices exact stage1 step_noise_audio[s1_stop..]");
     const model::Modulation mod = model::assign_modulation(req, req.sigmas.front());
-    require(std::abs(mod.timesteps[std::size_t(mod.audio_t)] - 1.0f) < 1e-6f,
-            "split stage2 pins audio modulation timestep to t_a == 1.0");
+    require(mod.timesteps[std::size_t(mod.audio_t)] < 0.99f,
+            "split stage2 keeps active audio modulation timestep t_a < 1.0");
 
-    const engine::WindowPlan wplan = engine::plan_windows(g_s2.video_t, g_s2.audio_t, 0, 39, 17);
-    require(wplan.is_windowed(), "multi-window plan active for stage2 audio lock check");
-    const engine::WindowPackContext wp = engine::pack_windows(enc, s2_in, s2_pack, wplan, true);
-    require(wp.base_request.mask_audio.size() == a_floats &&
-                std::all_of(wp.base_request.mask_audio.begin(), wp.base_request.mask_audio.end(),
-                            [](float m) { return m == 0.f; }),
-            "windowed split stage2 pack pins all audio floats with mask_audio == 0");
-    require(wp.base_request.clean_audio == req.clean_audio, "windowed split stage2 preserves exact clean_audio");
+    const engine::WindowPlan wplan = engine::plan_windows(g_s1.video_t, g_s1.audio_t, 0, 39, 17);
+    require(wplan.is_windowed(), "multi-window plan active for stage2 audio carry check");
+    engine::WindowPackContext wp = engine::pack_windows(enc_s2, s2_in, s2_pack, wplan, true);
+    state_copy = s1_audio_state;
+    noise_copy = s1_req.step_noise_audio;
+    models::h3::apply_split_audio_carry(mo62.latent_upscaler.mode, s2_pack.audio_mode, plan62.stage1_stop_after_step,
+                                        state_copy, noise_copy, wp.base_request);
+    require(wp.base_request.audio == s1_audio_state, "windowed split stage2 carries exact stage1 audio_state");
+    require(wp.base_request.step_noise_audio[0] == s1_req.step_noise_audio[6],
+            "windowed split stage2 carries exact stage1 step_noise_audio");
 
-    s2_pack.audio_mode = engine::AudioMode::generate;
-    const model::Request unlocked = engine::pack(enc, s2_in, s2_pack);
-    require(unlocked.mask_audio.empty(), "unlocked generate leaves mask_audio empty (regression guard)");
+    model::Request short_noise_req = engine::pack(enc_s2, s2_in, s2_pack);
+    const std::vector<float> orig_step_noise = short_noise_req.step_noise_audio[0];
+    state_copy = s1_audio_state;
+    std::vector<std::vector<float>> short_noise(2, std::vector<float>(a_floats, 0.5f));
+    models::h3::apply_split_audio_carry(model::LatentUpscaleMode::split, engine::AudioMode::generate, 6, state_copy,
+                                        short_noise, short_noise_req);
+    require(short_noise_req.audio == s1_audio_state && short_noise_req.step_noise_audio[0] == orig_step_noise,
+            "short stage1 step_noise_audio still carries audio_state without out-of-bounds");
+
+    for (const auto& [m, am] : std::initializer_list<std::pair<model::LatentUpscaleMode, engine::AudioMode>>{
+             {model::LatentUpscaleMode::refine, engine::AudioMode::generate},
+             {model::LatentUpscaleMode::upscale_only, engine::AudioMode::generate},
+             {model::LatentUpscaleMode::split, engine::AudioMode::forced},
+             {model::LatentUpscaleMode::split, engine::AudioMode::none},
+             {model::LatentUpscaleMode::split, engine::AudioMode::locked_latent},
+         }) {
+      model::Request untouched = engine::pack(enc_s2, s2_in, s2_pack);
+      const std::vector<float> before_a = untouched.audio;
+      state_copy = s1_audio_state;
+      noise_copy = s1_req.step_noise_audio;
+      models::h3::apply_split_audio_carry(m, am, 6, state_copy, noise_copy, untouched);
+      require(untouched.audio == before_a, "non-split/non-generate modes do not overwrite stage2 audio");
+    }
+
+    engine::Encoded enc_ref = enc_s2;
+    enc_ref.canvas.audio_t = g_s1.audio_t;
+    enc_ref.canvas.audio_latent.assign(a_floats, 0.3f);
+    engine::PackSettings ref_pack = s2_pack;
+    ref_pack.audio_mode =
+        models::h3::stage2_audio_mode(model::LatentUpscaleMode::refine, engine::AudioMode::generate, true);
+    require(ref_pack.audio_mode == engine::AudioMode::locked_latent, "refine stage2 locks finished audio");
+    const model::Request ref_req = engine::pack(enc_ref, s2_in, ref_pack);
+    require(ref_req.mask_audio.size() == a_floats &&
+                std::all_of(ref_req.mask_audio.begin(), ref_req.mask_audio.end(), [](float m) { return m == 0.f; }),
+            "refine stage2 pins all audio floats with mask_audio == 0");
+    const model::Modulation ref_mod = model::assign_modulation(ref_req, ref_req.sigmas.front());
+    require(std::abs(ref_mod.timesteps[std::size_t(ref_mod.audio_t)] - 1.0f) < 1e-6f,
+            "refine stage2 pins audio modulation timestep to t_a == 1.0");
+
+    std::vector<float> forced_pcm(std::size_t(48000) * 4 * 2, 0.05f);
+    tela_inputs forced_in = s2_in;
+    forced_in.audio = forced_pcm.data();
+    forced_in.audio_samples = 48000 * 4;
+    forced_in.audio_rate = 48000;
+    forced_in.audio_channels = 2;
+    engine::PackSettings forced_pack = s2_pack;
+    forced_pack.audio_mode = models::h3::stage2_audio_mode(mo62.latent_upscaler.mode, engine::AudioMode::forced, true);
+    require(forced_pack.audio_mode == engine::AudioMode::forced, "6+2 stage2 preserves forced audio");
+    const engine::Geometry g_forced = engine::geometry(forced_in, forced_pack);
+    engine::Encoded enc_forced = enc_s2;
+    enc_forced.sound.standalone_refs.push_back(
+        {std::vector<float>(std::size_t(model::audio_in) * model::audio_streams *
+                                g_forced.standalone_audios[0].reference_t,
+                            0.2f),
+         g_forced.standalone_audios[0].reference_t});
+    enc_forced.sound.target = {std::vector<float>(a_floats, 0.75f), g_forced.audio_t};
+    const model::Request forced_req = engine::pack(enc_forced, forced_in, forced_pack);
+    require(forced_req.mask_audio.size() == a_floats &&
+                std::all_of(forced_req.mask_audio.begin(), forced_req.mask_audio.end(), [](float m) { return m == 0.f; }),
+            "forced split stage2 pins all audio floats with mask_audio == 0");
+    require(std::abs(forced_req.clean_audio.front() - 0.75f * forced_req.audio_scale) < 1e-5f,
+            "forced split stage2 uses soundtrack target latent");
   }
 }
 

@@ -136,6 +136,10 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
                                     bool has_audio_latent) noexcept;
+void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
+                             std::vector<float>& stage1_audio_state,
+                             std::vector<std::vector<float>>& stage1_step_noise_audio,
+                             model::Request& stage2_req) noexcept;
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
