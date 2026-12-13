@@ -173,7 +173,7 @@ struct StepNoiseStage {
   ~StepNoiseStage() noexcept {
     if (!pinned) return;
     for (int i = 0; i < 2; ++i) {
-      if (busy[i]) done[i].sync_nothrow();
+      if (busy[i]) gpu::drain_teardown(done[i]);
     }
   }
 };
@@ -194,7 +194,7 @@ void stage_step_noise(const Request& request, const Latents& latents, int step, 
     throw std::runtime_error("step_sampler: step_noise_audio[" + std::to_string(step) + "] size mismatch");
   if (stage && stage->pinned) {
     const int slot = step & 1;
-    if (stage->busy[slot]) stage->done[slot].sync();
+    if (stage->busy[slot]) gpu::sync_stage(stage->done[slot]);
     float* dst = stage->slots[slot];
     std::memcpy(dst, nv.data(), latents.video_floats * sizeof(float));
     if (audio_floats > 0)
@@ -271,7 +271,7 @@ struct TimerEvents {
     begin.record(stream);
     work();
     end.record(stream);
-    end.sync();
+    gpu::sync_diagnostic(end);
     float ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, begin, end));
     return double(ms);
@@ -546,16 +546,25 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
   const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
   if (usable < vram::sat_add(dwd_need, std::size_t(256) << 20)) {
-    bool parked = false;
-    if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
-    if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
-    if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
-      model.controlnet->heap.park(stream, HostPin::unpinned);
-      parked = true;
-    }
-    if (parked) {
-      model.heap_parks.fetch_add(1, std::memory_order_relaxed);
-      perf::state().record_heap_park("dwd_vram");
+    if (model.is_oneshot) {
+      if (stream) gpu::sync_setup(stream);
+      model.graph_cache.reset();
+      plan::release_caches(model.plan);
+      model.branch_heap.release();
+      model.heap.release();
+      model.controlnet.reset();
+    } else {
+      bool parked = false;
+      if (model.heap.used() > 0 && !model.heap.is_parked()) { model.heap.park(stream, HostPin::unpinned); parked = true; }
+      if (model.branch_heap.used() > 0 && !model.branch_heap.is_parked()) { model.branch_heap.park(stream, HostPin::unpinned); parked = true; }
+      if (model.controlnet && model.controlnet->heap.used() > 0 && !model.controlnet->heap.is_parked()) {
+        model.controlnet->heap.park(stream, HostPin::unpinned);
+        parked = true;
+      }
+      if (parked) {
+        model.heap_parks.fetch_add(1, std::memory_order_relaxed);
+        perf::state().record_heap_park("dwd_vram");
+      }
     }
   }
   const std::unique_ptr<SolH3DWDHead> head = SolH3DWDHead::load(request.dwd_adapter, stream);
@@ -1109,8 +1118,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = run_steps > 1 && !cache.active && request.layout_no_kf.rows == 0 &&
-                          !(model.progress && model.progress->on_step_x0) && !gpu::is_paced();
+  const bool defer_sync = run_steps > 1 && !cache.active && request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> marks;
     marks.reserve(std::size_t(run_steps + 1));
@@ -1121,10 +1129,15 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       perf::Range nvtx_step("dit_step");
       const bool sub = has_substep(request.sampler, request.sigmas, step);
       run_one_step(step, eval_idx, sub, false);
+      const int done_eval = eval_idx + (sub ? 1 : 0);
       eval_idx += sub ? 2 : 1;
       marks[std::size_t(step + 1)].record(stream);
+      if (model.progress && model.progress->on_step_x0) {
+        model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
+                                   request.video_t, request.video_h, request.video_w, 0.0, stream);
+      }
     }
-    marks[std::size_t(run_steps)].sync();
+    gpu::sync_diagnostic(marks[std::size_t(run_steps)]);
     result.step_ms.reserve(std::size_t(run_steps));
     for (int step = 0; step < run_steps; ++step) {
       float ms = 0.f;

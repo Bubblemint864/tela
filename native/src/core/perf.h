@@ -99,7 +99,7 @@ struct CudaGraphStats {
     if (!reason) return false;
     const std::string_view r(reason);
     return r == "user" || r == "not_applicable" || r == "disabled" || r == "single_step" || r == "gpu_limit" ||
-           r == "hessian_capture";
+           r == "hessian_capture" || r == "short_run";
   }
 
   void record_off(const char* reason, bool is_warn) noexcept {
@@ -127,6 +127,7 @@ struct PdlStats {
   std::atomic<std::size_t> launches{0};
   std::atomic<const char*> off_reason{nullptr};
   std::atomic<bool> warn_off{false};
+  std::atomic<bool> force_off{false};
 
   void reset() noexcept {
     seen.store(false, std::memory_order_relaxed);
