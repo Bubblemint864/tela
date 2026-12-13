@@ -483,6 +483,32 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
 #   :tile-overlap=<px>      VAE spatial tile overlap (default 64)
 #   :noise=<f>              initial noise scale (default 1.0)
 
+# 10e. Native Latent Upscaler / SelfLift Split (two-stage generation at a higher resolution)
+# Lifts the video latents between two sampling stages instead of upscaling decoded pixels at the end.
+# Bare filenames resolve inside latent_upscale_models/ under the model roots (--models / $TELA_MODELS).
+# Accepted by `render`, but not listed in `tela render --help`.
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --spark-warmup 0 \
+  --size 960x544 --frames 362 --steps 8 --audio generate --seed 777 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
+  --prompt @prompt.txt -o out_1920x1088.mp4
+
+# Modifiers (`--latent-upscaler <name|path|off>[:<modifier>...]`, all optional):
+#   :<S1>+<S2>      split mode: S1 steps at --size, latent lift, S2 steps at the lifted size.
+#                   --steps must equal S1+S2 (or match the --knots count).
+#   :size=<WxH>     lifted latent size, both multiples of 32 (default: scale from :x<scale>, else upscale-only)
+#   :x<scale>       scale factor instead of an absolute WxH target
+#   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
+#   :denoise=<d>    refine mode: reuse an existing latent canvas, denoise it by d, no extra steps
+#   off | none      disable
+# Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
+# --stop-after-step or --resume-step.
+# Cost (RTX 4080 SUPER, INT8 base, 8 steps, 362 frames, 32 kHz audio):
+#   960x544 only ............. DiT 97.9 s, decode 13.5 s, peak_mib 23735
+#   960x544 -> 1920x1088 :6+2  DiT 259.3 s + 4.8 s lift, decode 39.1 s, peak_mib 31278
+#                               (resident=43/50, block-ring streaming, streamed=7/50)
+#   960x544 -> 1920x1088 :7+1  DiT 178.9 s + 4.8 s lift, decode 39.0 s, peak_mib 31198 (resident=43/50)
+
 # 11a. Build a Reusable RefMod (bare -o name saves to $TELA_MODELS/refmods/dama.safetensors)
 tela refmod \
   --ref face.png:1mp --concept character --retention fully_preserved \
