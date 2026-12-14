@@ -156,6 +156,7 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
     case vae::DecodePrecision::int8: return "int8";
     case vae::DecodePrecision::int8_bf16: return "int8:bf16";
     case vae::DecodePrecision::int4: return "w4a4";
+    case vae::DecodePrecision::fp16: return "fp16";
   }
   return "int8";
 }

@@ -119,6 +119,7 @@ std::string identity_of(const model::Options& o) {
   if (o.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (o.vae_decode_precision == vae::DecodePrecision::int4) id += "|vae_dec=int4";
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
+  else if (o.vae_decode_precision == vae::DecodePrecision::fp16) id += "|vae_dec=fp16";
   static constexpr const char* k_text_tags[] = {"", "|text_int4=1", "|text=w4a8", "|text=nvfp4", "|text=nvfp4a8", "|text=bf16"};
   id += k_text_tags[static_cast<std::size_t>(o.text_precision)];
   if (!o.plato_key.empty()) id += "|plato_key=" + o.plato_key.string();
@@ -572,6 +573,8 @@ class H3Pipeline final : public engine::Pipeline {
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
     warn_multistage_sampler_compat(stage.next_options, model_.weights);
+    if (const std::string msg = model::low_step_no_lora_warning(stage.next_options, model_.weights.head); !msg.empty())
+      warn("", msg);
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 

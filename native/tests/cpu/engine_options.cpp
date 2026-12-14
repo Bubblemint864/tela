@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
                                   "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
                                   "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
                                   "quant=audio=fp32", "quant=attn=f16", "quant=vae-video-enc=fp4", "quant=vae-video-dec=fp4",
-                                  "quant=vae-video-dec=fp16", "quant=dit=fp8", "quant=attn-dense=bf16",
+                                  "quant=vae-video-dec=fp8", "quant=dit=fp8", "quant=attn-dense=bf16",
                                   "quant=attn-sparse=f16", "quant=text=fp16"}) {
       expect_rejected(bad_quant, "quant");
     }
@@ -626,6 +626,119 @@ int main(int argc, char** argv) {
                   qp.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
                   qp.video_vae_decode == model::k_vae_int8_file,
               "quant lines in preset file apply cleanly");
+    }
+    {
+      const model::Options fp16_dec = parse({"quant=vae-video-dec=fp16"});
+      require(fp16_dec.vae_decode_precision == tela::vae::DecodePrecision::fp16 &&
+                  fp16_dec.has_explicit_vae_decode_precision &&
+                  fp16_dec.video_vae_decode == model::k_vae_fp16_file,
+              "quant=vae-video-dec=fp16 selects fp16 precision and default fp16 VAE file");
+      const model::Options fp16_custom = parse({"video-vae-decode=custom_vae.safetensors", "quant=vae-video-dec=fp16"});
+      require(fp16_custom.vae_decode_precision == tela::vae::DecodePrecision::fp16 &&
+                  fp16_custom.video_vae_decode == "custom_vae.safetensors",
+              "quant=vae-video-dec=fp16 preserves explicit --video-vae-decode");
+      const model::Options back_to_int8 = parse({"quant=vae-video-dec=fp16", "quant=vae-video-dec=int8"});
+      require(back_to_int8.vae_decode_precision == tela::vae::DecodePrecision::int8 &&
+                  back_to_int8.video_vae_decode == model::k_vae_int8_file,
+              "switching back to quant=vae-video-dec=int8 restores default int8 VAE file");
+    }
+    {
+      check::ScratchDir scratch("engine_options_vae_probe");
+      const fs::path vae_dir = scratch.dir / "vae";
+      fs::create_directories(vae_dir);
+      auto write_probe_vae = [](const fs::path& dst, const char* dtype, std::size_t nbytes) {
+        const std::string hdr =
+            std::string(R"({"decoder.transformer_blocks.0.attn.to_qkv.weight":{"dtype":")") + dtype +
+            R"(","shape":[2,2],"data_offsets":[0,)" + std::to_string(nbytes) + "]}}";
+        const std::uint64_t hlen = hdr.size();
+        std::ofstream out(dst, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hlen), 8);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        const std::vector<char> zeros(nbytes, 0);
+        out.write(zeros.data(), std::streamsize(zeros.size()));
+      };
+      const fs::path fp16_path = vae_dir / "custom_fp16_vae.safetensors";
+      const fs::path int8_path = vae_dir / "custom_int8_vae.safetensors";
+      write_probe_vae(fp16_path, "F16", 8);
+      write_probe_vae(int8_path, "I8", 4);
+      const tela::parse::ModelRoot root{scratch.dir, "test"};
+
+      model::Options auto_fp16 = parse({"video-vae-decode=" + tela::parse::utf8_from_path(fp16_path)});
+      require(!auto_fp16.has_explicit_vae_decode_precision &&
+                  auto_fp16.vae_decode_precision == tela::vae::DecodePrecision::int8,
+              "before resolve_vae_paths precision starts at default int8");
+      model::resolve_vae_paths(auto_fp16, std::span(&root, 1), false, false);
+      require(auto_fp16.vae_decode_precision == tela::vae::DecodePrecision::fp16,
+              "resolve_vae_paths auto-detects fp16 precision from floating-point video VAE checkpoint");
+
+      model::Options int4_then_fp16 =
+          parse({"quant=vae-video-dec=int4", "video-vae-decode=" + tela::parse::utf8_from_path(fp16_path)});
+      model::resolve_vae_paths(int4_then_fp16, std::span(&root, 1), false, false);
+      require(int4_then_fp16.vae_decode_precision == tela::vae::DecodePrecision::fp16,
+              "--quant vae-video-dec=int4 --video-vae-decode <fp16> re-probes to fp16");
+
+      model::Options fp16_then_int8 =
+          parse({"quant=vae-video-dec=fp16", "video-vae-decode=" + tela::parse::utf8_from_path(int8_path)});
+      model::resolve_vae_paths(fp16_then_int8, std::span(&root, 1), false, false);
+      require(fp16_then_int8.vae_decode_precision == tela::vae::DecodePrecision::int8,
+              "--quant vae-video-dec=fp16 --video-vae-decode <int8> re-probes to int8");
+    }
+    {
+      model::StepHead plain_head{};
+      plain_head.kind = model::HeadKind::plain;
+      model::StepHead pdd_head{};
+      pdd_head.kind = model::HeadKind::pdd;
+      model::StepHead basis_head{};
+      basis_head.kind = model::HeadKind::horizon_basis;
+
+      model::Options low_base = parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6"});
+      require(!model::low_step_no_lora_warning(low_base, plain_head).empty(),
+              "low-step no-LoRA warning fires for 6 steps on base checkpoint");
+      model::Options low_knots = parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                                        "knots=1.0,0.8,0.5,0.2,0.0"});
+      require(!model::low_step_no_lora_warning(low_knots, plain_head).empty(),
+              "low-step no-LoRA warning fires for 4-step knots on base checkpoint");
+      model::Options low_10 = parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=10"});
+      require(!model::low_step_no_lora_warning(low_10, plain_head).empty(),
+              "low-step no-LoRA warning fires at 10 steps boundary");
+      model::Options zero_lora =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6", "lora=foo.safetensors:0.0"});
+      require(!model::low_step_no_lora_warning(zero_lora, plain_head).empty(),
+              "low-step no-LoRA warning fires when only zero-strength LoRA is given");
+
+      model::Options high_11 = parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=11"});
+      require(model::low_step_no_lora_warning(high_11, plain_head).empty(),
+              "low-step no-LoRA warning stays silent for steps > 10");
+      model::Options with_lora =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6", "lora=turbo.safetensors:1.0"});
+      require(model::low_step_no_lora_warning(with_lora, plain_head).empty(),
+              "low-step no-LoRA warning stays silent when LoRA is present");
+      model::Options with_dwd =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=4", "dwd-adapter=pi.safetensors"});
+      require(model::low_step_no_lora_warning(with_dwd, plain_head).empty(),
+              "low-step no-LoRA warning stays silent with --dwd-adapter");
+      model::Options partial_denoise =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6", "denoise=0.7"});
+      require(model::low_step_no_lora_warning(partial_denoise, plain_head).empty(),
+              "low-step no-LoRA warning stays silent for partial denoise");
+      model::Options dub_mode =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6", "dub=clip.mp4"});
+      require(model::low_step_no_lora_warning(dub_mode, plain_head).empty(),
+              "low-step no-LoRA warning stays silent for --dub");
+      model::Options remake_mode =
+          parse({"checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors", "steps=6", "remake=on"});
+      require(model::low_step_no_lora_warning(remake_mode, plain_head).empty(),
+              "low-step no-LoRA warning stays silent for --remake");
+      require(model::low_step_no_lora_warning(low_base, pdd_head).empty() &&
+                  model::low_step_no_lora_warning(low_base, basis_head).empty(),
+              "low-step no-LoRA warning stays silent for PDD and AnyFlow 2.0 heads");
+      for (const char* fast_ckpt : {"fasth3_omniref_8step_pruned_int8_convrot.safetensors",
+                                    "minimax_h3_turbo_int8.safetensors", "minimax_h3_pdd_4step.safetensors",
+                                    "minimax_h3_6step_baked.safetensors", "minimax_h3_pika_baked.safetensors"}) {
+        model::Options fast_opt = parse({std::string("checkpoint=") + fast_ckpt, "steps=8"});
+        require(model::low_step_no_lora_warning(fast_opt, plain_head).empty(),
+                std::string("low-step no-LoRA warning stays silent for distilled checkpoint ") + fast_ckpt);
+      }
     }
     require(parse({"step_cache=off"}).attention.step_cache == plan::StepCache::off &&
                 parse({"step_cache=off"}).attention.reuse_blocks == 0,

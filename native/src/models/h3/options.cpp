@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -252,9 +253,13 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int8", vae::DecodePrecision::int8},
         {"int8:bf16", vae::DecodePrecision::int8_bf16},
         {"int4", vae::DecodePrecision::int4},
+        {"fp16", vae::DecodePrecision::fp16},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
+    options.has_explicit_vae_decode_precision = true;
+    if (!options.has_explicit_video_vae_decode)
+      options.video_vae_decode =
+          (options.vae_decode_precision == vae::DecodePrecision::fp16) ? k_vae_fp16_file : k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {
@@ -382,7 +387,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
     options.has_explicit_video_vae_decode = true;
-    if (options.vae_decode_precision == vae::DecodePrecision::int4)
+    options.has_explicit_vae_decode_precision = false;
+    if (options.vae_decode_precision == vae::DecodePrecision::int4 ||
+        options.vae_decode_precision == vae::DecodePrecision::fp16)
       options.vae_decode_precision = vae::DecodePrecision::int8;
   } else if (key == "image-vae") {
     const std::string low = ascii_lower(value);
@@ -867,6 +874,14 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
     opts.video_vae = opts.video_vae_decode;
+  std::error_code dec_ec;
+  if (!opts.has_explicit_vae_decode_precision && fs::is_regular_file(opts.video_vae_decode, dec_ec) && !dec_ec) {
+    try {
+      if (vae::Decoder::is_float_checkpoint(Safetensors(opts.video_vae_decode)))
+        opts.vae_decode_precision = vae::DecodePrecision::fp16;
+    } catch (const std::exception&) {
+    }
+  }
   if (include_image_vae) {
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
     else if (!opts.image_vae.empty())
@@ -986,6 +1001,29 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
   }
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
   return src;
+}
+
+std::string low_step_no_lora_warning(const Options& options, const StepHead& head) {
+  const int steps = options.pack.knots.size() > 1 ? int(options.pack.knots.size()) - 1 : options.steps;
+  if (steps <= 0 || steps > 10) return {};
+  if (!options.dwd_adapter.empty() || options.pack.denoise < 0.999f || !options.dub.empty() ||
+      options.pack.is_lock_video || options.pack.is_remake)
+    return {};
+  if (head.kind != HeadKind::plain) return {};
+  if (std::any_of(options.loras.begin(), options.loras.end(), [](const lora::File& f) { return f.strength != 0.f; }))
+    return {};
+  const std::string fname = ascii_lower(options.checkpoint.filename().string());
+  static constexpr std::string_view k_fast_tags[] = {
+      "fasth3", "fast_h3", "fast-h3", "pdd", "turbo", "pika", "4step", "4_step", "4-step",
+      "6step",  "6_step",  "6-step",  "8step", "8_step", "8-step", "distill"};
+  for (const std::string_view tag : k_fast_tags)
+    if (fname.find(tag) != std::string::npos) return {};
+  const std::string ckpt =
+      options.checkpoint.empty() ? std::string("base H3 checkpoint") : options.checkpoint.filename().string();
+  return std::format(
+      "running {} steps on {} with no LoRA can produce under-denoised video and quiet audio; "
+      "pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), or raise --steps to 20-30 with --cfg.",
+      steps, ckpt);
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {

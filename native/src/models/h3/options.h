@@ -84,6 +84,7 @@ struct Options : engine::Options {
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;
   bool has_explicit_video_vae_decode = false;
+  bool has_explicit_vae_decode_precision = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_text_precision = false;
   plan::Settings attention;
@@ -121,6 +122,7 @@ Options parse(const engine::Options& common, bool dedupe_loras = true);
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio);
+std::string low_step_no_lora_warning(const Options& options, const StepHead& head);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
                        bool emit_log = true);
 engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);

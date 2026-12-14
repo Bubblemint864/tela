@@ -202,7 +202,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
   - Optional 21 GB INT8 oracles: `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`, `minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `fasth3_omniref_8step_pruned_int8_convrot.safetensors`, `viggle_remake_swap_pruned_int8_convrot.safetensors`, `viggle_remake_edit_pruned_int8_convrot.safetensors`.
   - Unpruned Comfy-Org H3 checkpoints (`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}.safetensors`) also load directly via on-the-fly rank-8 AdaLN projection at load time with zero extra runtime VRAM or latency (`--controlnet` and AdaLN-targeting LoRAs still require a pruned checkpoint or `tela quantize`).
 - **`text_encoders/`:** `qwen3vl_32b_minimax_h3_int4.safetensors` (universal 14.73 GB W4A8), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` (Blackwell 15.69 GB), or `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (27.14 GB INT8 oracle).
-- **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
+- **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), optional `minimax_h3_video_vae_fp16.safetensors` (native FP16 decoder via `--quant vae-video-dec=fp16`), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
 - **`loras/`:** `pika_h3_flex_ref2va_v1_bf16.safetensors` (6-step Ref2VA), `anyflow2_h3_ref2va_33b_4step_bf16.safetensors` (4-step Ref2VA), `anyflow2_h3_t2va_33b_4step_bf16.safetensors` (4-step T2VA/FL2VA), `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (8-step FL2VA), `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` / `pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors` (`pi-H3 1.5`), `codecopsd_minimax_h3_ref2va.safetensors` (`--ref-tokens codec`).
 - **`model_patches/`:** `minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors` (4.3 GB INT8 Fun ControlNet-Union v2 for Depth, Pose, Canny on MiniMax-H3 video checkpoints).
 
@@ -238,9 +238,9 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
 
 | GPU Arch | DiT (`dit=`) | Text (`text=`) | Attention (`attn=`) | Video VAE Dec (`vae-video-dec=`) |
 |---|---|---|---|---|
-| **Ampere `sm_86` (RTX 30)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `int8` (default) | `int8` (default) or `int8:bf16` |
-| **Ada `sm_89` (RTX 40)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `fp8` (default) or `int8` | `int8` (default) or `int8:bf16` |
-| **Blackwell `sm_120`/`sm_121` (RTX 50 / PRO 6000 / DGX Spark)** | `nvfp4` (fastest), `nvfp4a8` (higher quality), `w4a8`, or `int8` | `nvfp4a8` (auto on `nvfp4_awq`/`nvfp4`), `w4a8`, or `int8` | `fp8` (default) or `fp4` (fastest) | `int8` (default) or `int8:bf16` |
+| **Ampere `sm_86` (RTX 30)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `int8` (default) | `int8` (default), `int8:bf16`, or `fp16` |
+| **Ada `sm_89` (RTX 40)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `fp8` (default) or `int8` | `int8` (default), `int8:bf16`, or `fp16` |
+| **Blackwell `sm_120`/`sm_121` (RTX 50 / PRO 6000 / DGX Spark)** | `nvfp4` (fastest), `nvfp4a8` (higher quality), `w4a8`, or `int8` | `nvfp4a8` (auto on `nvfp4_awq`/`nvfp4`), `w4a8`, or `int8` | `fp8` (default) or `fp4` (fastest) | `int8` (default), `int8:bf16`, or `fp16` |
 
 ### Samplers & official H3 schedules
 
