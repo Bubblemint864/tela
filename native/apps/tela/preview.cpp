@@ -1173,6 +1173,7 @@ void PreviewHud::worker_loop() {
       if (grid_gen_ == ggen) {
         preview_frames_ = std::move(projected);
         preview_kitty_frames_.clear();
+        anim_period_ms_ = 220;
         clear_kitty = kitty_drawn_;
         kitty_drawn_ = false;
         if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
@@ -1183,7 +1184,7 @@ void PreviewHud::worker_loop() {
         frame_rgb = preview_rgb_;
       }
     }
-    if (clear_kitty) write_tty(std::format("\x1b_Ga=d,d=i,i={},q=2;\x1b\\", k_hud_kitty_image_id));
+    if (clear_kitty) write_tty(std::format("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", k_hud_kitty_image_id));
     write_tty(format_hud(snap, frame_rgb.data(), g.rows, g.cols, term_cols_, is_redraw));
     if (!kitty_frame.empty()) {
       write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", g.rows, kitty_frame, g.rows));

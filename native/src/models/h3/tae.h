@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 
 namespace tela::tae {
@@ -19,7 +20,7 @@ struct VideoResult {
 
 struct DecodeOptions {
   bool allow_cuda_graph = true;
-  std::size_t max_vram_bytes = 0;
+  std::size_t max_vram_bytes = std::numeric_limits<std::size_t>::max();
   int max_batch_t = 0;
   int max_tail_b = 0;
 };

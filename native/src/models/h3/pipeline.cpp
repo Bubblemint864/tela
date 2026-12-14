@@ -636,17 +636,6 @@ class H3Pipeline final : public engine::Pipeline {
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
       preview_tae_view_ = {};
-      if (options_.preview != engine::PreviewMode::off && !s.eff_pack.is_lock_video) {
-        if (tae::Decoder* tae = ensure_preview_tae()) {
-          s.relay.tae = tae;
-          s.relay.tae_view = &preview_tae_view_;
-          s.relay.tae_fps = options_.preview_fps;
-          s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
-          const std::size_t usable =
-              models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
-          s.relay.tae_vram_budget = vram::sat_sub(usable, mapped_vram_bytes(model_));
-        }
-      }
     }
 
     {
@@ -1002,6 +991,30 @@ class H3Pipeline final : public engine::Pipeline {
                      win_attn, 0, stream);
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
+    s.relay.tae = nullptr;
+    preview_tae_view_ = {};
+    if (s.relay.fn && options_.preview != engine::PreviewMode::off && !s.eff_pack.is_lock_video) {
+      const std::size_t usable =
+          vram::usable_bytes(options_.device, mapped_vram_bytes(model_), options_.vram_budget_bytes);
+      const std::size_t tae_headroom = vram::sat_sub(usable, mapped_vram_bytes(model_));
+      if (tae_headroom > 0) {
+        if (tae::Decoder* tae = ensure_preview_tae()) {
+          s.relay.tae = tae;
+          s.relay.tae_view = &preview_tae_view_;
+          s.relay.tae_fps = options_.preview_fps;
+          s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
+          s.relay.tae_vram_budget = tae_headroom;
+        }
+      }
+    }
+    ScopeGuard release_tae{[&] {
+      s.relay.tae = nullptr;
+      preview_tae_view_ = {};
+      if (preview_tae_) {
+        if (stream) gpu::drain_teardown(stream);
+        preview_tae_->release_gpu();
+      }
+    }};
     const auto& base_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
     std::span<const float> prog_sigmas(base_req.sigmas);
     if (!s.wplan.is_windowed() && base_req.stop_after_step > 0 &&
@@ -1029,11 +1042,6 @@ class H3Pipeline final : public engine::Pipeline {
 
   engine::Decoded decode_outputs(RenderState& s, const model::Result& dit_res, cudaStream_t stream,
                                  engine::RenderResult& out) {
-    if (preview_tae_) {
-      if (stream) gpu::drain_teardown(stream);
-      preview_tae_view_ = {};
-      preview_tae_->release_gpu();
-    }
     engine::Codecs& codecs = ensure_codecs();
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     const std::size_t decode_scratch =

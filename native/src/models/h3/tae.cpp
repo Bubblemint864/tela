@@ -12,7 +12,6 @@
 #include "models/common/graph.h"
 #include "models/h3/kernels/tae.cuh"
 
-#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -590,11 +589,11 @@ struct Decoder::Impl {
   const std::uint8_t* run_plan(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat,
                                const TemporalPlan& plan, const DecodeOptions& opts, cudaStream_t stream) {
     const std::size_t w_bytes = total_weight_bytes(host_weights);
+    const bool has_budget = opts.max_vram_bytes != std::numeric_limits<std::size_t>::max();
     const std::size_t scratch_budget =
-        opts.max_vram_bytes > 0
-            ? std::min(k_batch_scratch_budget_bytes,
-                       opts.max_vram_bytes > w_bytes ? (opts.max_vram_bytes - w_bytes) : std::size_t(0))
-            : k_batch_scratch_budget_bytes;
+        has_budget ? std::min(k_batch_scratch_budget_bytes,
+                              opts.max_vram_bytes > w_bytes ? (opts.max_vram_bytes - w_bytes) : std::size_t(0))
+                   : k_batch_scratch_budget_bytes;
     const bool need_host_slice = !is_device;
     const int chunk_b = pick_batch_t(h_lat, w_lat, plan, scratch_budget, need_host_slice, opts.max_batch_t, opts.max_tail_b);
 
@@ -622,7 +621,7 @@ struct Decoder::Impl {
     const int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep, scratch_budget, opts.max_tail_b);
     const std::size_t need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
                                                    chunk_b < plan.total_in_t, need_host_slice);
-    if (opts.max_vram_bytes > 0 && w_bytes + need > opts.max_vram_bytes) {
+    if (has_budget && w_bytes + need > opts.max_vram_bytes) {
       throw std::runtime_error("tae: required VRAM exceeds budget");
     }
 

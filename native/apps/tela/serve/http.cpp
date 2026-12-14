@@ -154,7 +154,6 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
   }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
-  if (!has_option_key(eff, "preview")) eff.push_back("preview=off");
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
   if (job.has_crf) encode.crf = job.video_encode.crf;
@@ -325,6 +324,8 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  if (!has_option_key(st.policy.global_options, "preview"))
+    st.policy.global_options.insert(st.policy.global_options.begin(), "preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -380,7 +381,7 @@ int serve(const ServeConfig& cfg) {
 
   std::thread loader([&] {
     try {
-      std::vector<std::string> open_options{"preload-codecs=on"};
+      std::vector<std::string> open_options{"preview=off", "preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());

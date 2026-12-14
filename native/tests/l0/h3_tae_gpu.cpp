@@ -259,8 +259,7 @@ int main() {
     // across both CUDA Graph capture/replay and --cuda-graph off against the exact FP32 oracle.
     {
       const std::vector<std::uint8_t> ref_24 = oracle_decode_video(net, latent, vt, h, w, 2, 2);
-      const tela::tae::DecodeOptions chunked_graph{
-          .allow_cuda_graph = true, .max_vram_bytes = 0, .max_batch_t = 2, .max_tail_b = 1};
+      const tela::tae::DecodeOptions chunked_graph{.allow_cuda_graph = true, .max_batch_t = 2, .max_tail_b = 1};
       const tela::tae::VideoResult cg1 = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), chunked_graph);
       check::require(cg1.rgb != nullptr && cg1.frame_count == 22, "chunked+double-buffered 24fps shape");
       const std::size_t nbytes = std::size_t(cg1.frame_count) * cg1.width * cg1.height * 3;
@@ -274,15 +273,19 @@ int main() {
       check::require(cg2.rgb != nullptr && std::equal(cg1_rgb.begin(), cg1_rgb.end(), cg2.rgb),
                      "chunked+double-buffered CUDA graph replay is bit-exact");
 
-      const tela::tae::DecodeOptions chunked_nograph{
-          .allow_cuda_graph = false, .max_vram_bytes = 0, .max_batch_t = 2, .max_tail_b = 1};
+      const tela::tae::DecodeOptions chunked_nograph{.allow_cuda_graph = false, .max_batch_t = 2, .max_tail_b = 1};
       const tela::tae::VideoResult ng = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), chunked_nograph);
       check::require(ng.rgb != nullptr && std::equal(cg1_rgb.begin(), cg1_rgb.end(), ng.rgb),
                      "chunked+double-buffered --cuda-graph off matches graph output");
     }
 
-    // VRAM budget guard: tight budget must reject cleanly without crashing.
+    // VRAM budget guard: 0 and tight budgets must reject cleanly without crashing.
     {
+      const tela::tae::DecodeOptions zero_budget{.allow_cuda_graph = false, .max_vram_bytes = 0};
+      check::require(!check::error_of([&] {
+                       (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), zero_budget);
+                     }).empty(),
+                     "zero max_vram_bytes budget rejects cleanly");
       const tela::tae::DecodeOptions tight{.allow_cuda_graph = false, .max_vram_bytes = 1024};
       check::require(!check::error_of([&] {
                        (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), tight);
