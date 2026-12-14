@@ -109,6 +109,16 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual([(r["frame"], r["feature"]) for r in rows if r["flag"] == "missing"],
                          [("1", "mouth"), ("4", "eye0"), ("4", "eye1"), ("4", "mouth")])
 
+    def test_missing_eye_does_not_hide_repeated_mouth_damage(self):
+        self.points[1, 33] = np.nan
+        np.save(self.mesh, self.points)
+        repeated = self.frames.copy()
+        repeated[1:4, 84:132, 48:112] = 0
+        summary, _ = self.review(self.clip("damaged", repeated))
+        self.assertEqual(summary[0]["status"], "REVIEW")
+        self.assertEqual(summary[0]["longest_same_feature"], "3")
+        self.assertEqual(summary[0]["missing_frames"], "1")
+
     def test_invalid_mesh(self):
         for points, reason in [(self.points[:-1], "numeric"), (self.points.astype(bool), "numeric")]:
             np.save(self.mesh, points)

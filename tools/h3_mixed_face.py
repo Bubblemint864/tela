@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import cv2
@@ -20,6 +21,26 @@ def spans(frames):
         start, index = end, index + 1
 
 
+def source_indices(count, fps, frames):
+    """Mirror engine/media.cpp pick_frames, including its rounding at frame boundaries."""
+    if not math.isfinite(fps) or fps <= 0 or not math.isfinite(1 / fps):
+        raise ValueError("source fps must be finite and positive")
+    if count is None:
+        # Match read_clip's decode limit. Container frame counts can be missing or inaccurate.
+        count = math.ceil(frames * fps / 24) + 2
+    step = 1 / 24
+    clock = step
+    picked = []
+    for i in range(count):
+        while clock >= step:
+            picked.append(i)
+            if len(picked) == frames:
+                return np.array(picked)
+            clock -= step
+        clock += 1 / fps
+    raise ValueError("source is shorter than the render after frame rate conversion")
+
+
 def detect(path, frames, width, height):
     detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     if detector.empty():
@@ -27,18 +48,26 @@ def detect(path, frames, width, height):
     stream = cv2.VideoCapture(str(path))
     found = []
     try:
-        for i in range(frames):
+        if not stream.isOpened():
+            raise ValueError(f"cannot decode {path}")
+        indices = source_indices(None, stream.get(cv2.CAP_PROP_FPS), frames)
+        i = 0
+        for current in range(indices[-1] + 1):
             ok, image = stream.read()
             if not ok:
-                raise ValueError(f"guide missing frame {i}")
+                raise ValueError(f"guide missing source frame {current}")
+            if current != indices[i]:
+                continue
             if image.shape[0] * width != image.shape[1] * height:
                 raise ValueError("guide aspect ratio differs from coarse render")
             size = min(width, 480)
             gray = cv2.cvtColor(cv2.resize(image, (size, round(height * size / width)),
                                           interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
             faces = detector.detectMultiScale(cv2.equalizeHist(gray), 1.08, 5, minSize=(40, 40))
-            if len(faces):
-                found.append([i, *(np.array(max(faces, key=lambda a: a[2])) * width / size)])
+            while i < frames and current == indices[i]:
+                if len(faces):
+                    found.append([i, *(np.array(max(faces, key=lambda a: a[2])) * width / size)])
+                i += 1
     finally:
         stream.release()
     if not found:

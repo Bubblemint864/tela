@@ -185,10 +185,10 @@ def compare(path, frames, reference, writer):
             break
     peaks = ",".join(f"{i}/{name}" for i, name in worst)
     status = "ISOLATED" if hits else "no_trigger"
-    if missing:
-        status = "MISSING"
-    elif longest >= 3:
+    if longest >= 3:
         status = "REVIEW"
+    elif missing:
+        status = "MISSING"
     return path, status, f"{len(hits)}/{len(reference)}", longest, missing, peaks, darkest(eyes), len(boundary)
 
 

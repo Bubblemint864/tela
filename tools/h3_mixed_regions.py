@@ -14,7 +14,6 @@ The JSON report lists zero-based empty frames and spans after cropping and union
 
 import argparse
 import json
-import math
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -22,7 +21,7 @@ import cv2
 import numpy as np
 from safetensors.numpy import save
 
-from h3_mixed_face import spans
+from h3_mixed_face import source_indices, spans
 
 
 def margins(w, h, width, height):
@@ -36,27 +35,6 @@ def margins(w, h, width, height):
 def intervals(pixels, cells):
     edges = np.arange(cells + 1, dtype=np.int64) * pixels
     return edges[:-1] // cells, (edges[1:] + cells - 1) // cells
-
-
-def source_indices(count, fps, frames):
-    """Mirror engine/media.cpp pick_frames, including its rounding at frame boundaries."""
-    if not math.isfinite(fps) or fps <= 0 or not math.isfinite(1 / fps):
-        raise ValueError("source fps must be finite and positive")
-    if fps == 24:
-        if count < frames:
-            raise ValueError("source mask is shorter than the render")
-        return np.arange(frames)
-    step = 1 / 24
-    clock = step
-    picked = []
-    for i in range(count):
-        while clock >= step:
-            picked.append(i)
-            if len(picked) == frames:
-                return np.array(picked)
-            clock -= step
-        clock += 1 / fps
-    raise ValueError("source mask is shorter than the render after frame rate conversion")
 
 
 def concentrate(union, focus):

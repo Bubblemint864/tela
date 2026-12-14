@@ -114,10 +114,14 @@ class RegionMaskTest(unittest.TestCase):
         self.assertEqual(report["source_indices"][:9], [0, 2, 3, 4, 5, 7, 8, 9, 10])
         self.assertEqual(report["source_indices"][-1], 69)
         self.assertEqual(np.flatnonzero(result).tolist(), [16])
-        self.assertEqual(regions.source_indices(3, 12, 5).tolist(), [0, 1, 1, 2, 2])
         for fps in [0, float("inf"), float("nan"), -1, 60]:
             with self.assertRaises(ValueError):
                 regions.convert(self.src, ["masks"], 32, 32, 56, "guide", fps)
+        np.savez(self.src, masks=src[:3])
+        result, report = regions.convert(self.src, ["masks"], 32, 32, 5, "guide", 12)
+        self.assertEqual(report["source_indices"], [0, 1, 1, 2, 2])
+        self.assertEqual(report["empty_frames"], [0, 3, 4])
+        self.assertEqual(np.flatnonzero(result).tolist(), [1])
 
     def test_fractional_boundaries(self):
         # A single foreground pixel touches both rows and the first two columns.
