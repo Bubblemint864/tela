@@ -55,6 +55,7 @@ struct TwoStagePlan {
   std::vector<float> stage1_knots;
   std::vector<float> stage2_knots;
   plan::Settings stage2_attention;
+  model::mixed::Selection selection;
   int stage1_stop_after_step = 0;
   float split_sigma = 0.f;
 };
@@ -132,7 +133,7 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
 void check_inputs(const tela_inputs& in);
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd);
+                                   float cfg_scale, bool has_dwd, std::size_t dropped_rows = 0);
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out);

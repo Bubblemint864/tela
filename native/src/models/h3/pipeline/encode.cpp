@@ -576,21 +576,27 @@ void check_inputs(const tela_inputs& in) {
 
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd) {
-  return engine::plan_windows(
+                                   float cfg_scale, bool has_dwd, std::size_t dropped_rows) {
+  auto windows = engine::plan_windows(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
       [&](int win_t) -> engine::WindowFit {
-        const engine::WindowTokenEstimate est =
-            engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
+        auto est = engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
-        // The layout is still dense here. prepare_dit_plan checks the packed rows against the VRAM budget.
-        if (opts.mixed.enabled()) return {true, 0};
+        if (win_t == g.video_t && dropped_rows > 0) {
+          if (dropped_rows > est.media_tokens || dropped_rows > est.latent_floats / model::video_in)
+            throw std::logic_error("mixed-mask: target exceeds the window estimate");
+          est.media_tokens -= dropped_rows;
+          est.latent_floats -= dropped_rows * model::video_in;
+        }
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
             est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
             model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f));
         return {fe.fits, fe.peak_bytes};
       });
+  if (opts.mixed.enabled() && windows.is_windowed())
+    throw engine::ValidationError("mixed resolution requires a single window, use a shorter clip", "mixed-mask");
+  return windows;
 }
 
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {

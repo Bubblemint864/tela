@@ -240,9 +240,12 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     pack2.keyframe_until = 0.f;
   }
   const engine::Geometry g2 = engine::geometry(eff2, pack2, (drop_kf || s.keyframes.empty()) ? nullptr : &s.keyframes);
+  if (!opts.mixed.mask.empty())
+    s.two_stage.selection = model::mixed::prepare(opts.mixed, g2.video_t, g2.height / 16, g2.width / 16);
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
   const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, s.two_stage.stage2_attention,
-                                                    steps2, eff2.cfg_scale, !opts.dwd_adapter.empty());
+                                                    steps2, eff2.cfg_scale, !opts.dwd_adapter.empty(),
+                                                    s.two_stage.selection.dropped_rows());
   engine::check_render_compat(
       g2, wplan2,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
@@ -406,16 +409,14 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
 
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);
   s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
-                            !opts.dwd_adapter.empty());
+                            !opts.dwd_adapter.empty(), s.two_stage.selection.dropped_rows());
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);
-  if (opts.mixed.enabled() && s.wplan.is_windowed())
-    throw engine::ValidationError("mixed resolution does not support windowed refinement", "mixed-mask");
   s.request.mixed_experiment = opts.mixed.enabled();
   if (s.capture) s.request.capture = {s.capture->fine(), 0, 2};
   if (opts.mixed.reuse_switch) engine::renoise_switch(s.request, s.mixed);
-  if (!opts.mixed.mask.empty()) model::mixed::pack(s.request, opts.mixed, s.mixed);
+  if (!opts.mixed.mask.empty()) model::mixed::pack(s.request, std::move(s.two_stage.selection), s.mixed);
   if (!s.wplan.is_windowed()) {
     s.request.dwd_adapter = opts.dwd_adapter;
     s.request.stop_after_step = 0;

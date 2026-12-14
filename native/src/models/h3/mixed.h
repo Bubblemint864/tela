@@ -39,6 +39,13 @@ struct Experiment {
   bool enabled() const noexcept { return !mask.empty() || !capture.empty(); }
 };
 
+struct Selection {
+  Grid grid;
+  std::vector<float> affine;
+  bool packed = false;
+  std::size_t dropped_rows() const noexcept { return grid.offsets.empty() ? 0 : 4 * grid.blocks() - grid.rows(); }
+};
+
 struct Switch {
   std::vector<float> coarse, noisy;
   std::vector<double> positions;
@@ -50,7 +57,6 @@ struct Capture {
   bool active() const noexcept { return step >= 0; }
 };
 
-// A fitted key needs both resolutions from the same render.
 class CaptureFiles {
  public:
   explicit CaptureFiles(const std::filesystem::path& output);
@@ -68,7 +74,8 @@ class CaptureFiles {
 std::vector<float> pool(const Grid& grid, std::span<const float> noise);
 std::vector<float> gather(const Grid& grid, std::span<const float> coarse, std::span<const float> fine);
 void scatter(const Grid& grid, std::span<const float> packed, bool fine, std::span<float> out);
-void pack(Request& request, const Experiment& experiment, const Switch& source);
+Selection prepare(const Experiment& experiment, int video_t, int video_h, int video_w);
+void pack(Request& request, Selection selection, const Switch& source);
 
 }
 }

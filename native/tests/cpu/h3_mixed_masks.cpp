@@ -11,6 +11,7 @@
 #include <numeric>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace tela::model;
 using check::require;
@@ -116,7 +117,11 @@ void save_mask(const mixed::Experiment& exp, std::string_view mask, int h = 2, i
 void verify_pack(const Scene& s, const mixed::Experiment& exp, std::string_view mask) {
   save_mask(exp, mask);
   Request r = s.request;
-  mixed::pack(r, exp, s.source);
+  auto selection = mixed::prepare(exp, r.video_t, r.video_h, r.video_w);
+  const auto dropped = selection.dropped_rows();
+  mixed::pack(r, std::move(selection), s.source);
+  require(std::size_t(r.layout.rows) + dropped == std::size_t(s.request.layout.rows) &&
+              r.video.size() + dropped * video_in == s.request.video.size(), "window estimate disagrees with packing");
   require(r.audio == s.request.audio && r.cond_audio == s.request.cond_audio && r.cond_video == s.request.cond_video &&
               r.layout.tags == s.request.layout.tags, "packing changed context");
   if (mask.find(char(0)) == std::string_view::npos) {
@@ -182,6 +187,7 @@ void verify_pack(const Scene& s, const mixed::Experiment& exp, std::string_view 
 
 void test_pack() {
   check::ScratchDir tmp("h3-mixed");
+  require(mixed::Selection{}.dropped_rows() == 0, "dense estimate changed without a mask");
   mixed::Experiment exp;
   exp.mask = tmp.dir / "mask.safetensors";
   const Scene s = scene();
@@ -193,14 +199,16 @@ void test_pack() {
   exp.packed = true;
   verify_pack(s, exp, mask);
   exp.packed = false;
+  auto prepare = [&] { return mixed::prepare(exp, s.request.video_t, s.request.video_h, s.request.video_w); };
   auto reject = [&](auto damage, const char* message) {
     auto invalid = s;
     damage(invalid);
     const Request before = invalid.request;
-    require(!check::error_of([&] { mixed::pack(invalid.request, exp, invalid.source); }).empty(), message);
+    require(!check::error_of([&] { mixed::pack(invalid.request, prepare(), invalid.source); }).empty(), message);
     unchanged(invalid.request, before);
   };
   reject([](Scene& v) { v.request.video_w -= 2; }, "partial target block accepted");
+  reject([](Scene& v) { std::swap(v.request.video_w, v.request.video_h); }, "changed grid accepted after preflight");
   reject([](Scene& v) { v.request.mask_video.push_back(1); }, "masked target accepted");
   reject([](Scene& v) { v.request.layout_uncond = v.request.layout; }, "CFG layout accepted");
   reject([](Scene& v) { v.request.layout_no_kf = v.request.layout; }, "dynamic layout accepted");
@@ -209,23 +217,31 @@ void test_pack() {
   reject([](Scene& v) { v.source.noisy.pop_back(); }, "short switch video accepted");
   reject([](Scene& v) { v.source.coarse.pop_back(); }, "short clean video accepted");
   reject([](Scene& v) { v.request.step_noise_video.back().pop_back(); }, "short step noise accepted");
+  require(!check::error_of([&] { mixed::prepare(exp, 1, 8, 12); }).empty(), "wrong frame count accepted");
   check::write_text(exp.mask, mask.substr(1));
-  reject([](Scene&) {}, "short mask file accepted");
+  require(!check::error_of(prepare).empty(), "short mask file accepted");
   save_mask(exp, mask, 3, 2);
-  reject([](Scene&) {}, "transposed grid accepted");
+  require(!check::error_of(prepare).empty(), "transposed grid accepted");
   save_mask(exp, std::string(12, 2));
-  reject([](Scene&) {}, "nonbinary mask file accepted");
+  require(!check::error_of(prepare).empty(), "nonbinary mask file accepted");
   save_mask(exp, mask);
-  exp.key = tmp.dir / "bad.safetensors";
+  exp.key = tmp.dir / "key.safetensors";
   std::vector<float> affine(std::size_t(block_count) * 8 * heads * head_dim, 1.f);
   affine.back() = std::numeric_limits<float>::quiet_NaN();
   const auto bytes = std::as_bytes(std::span(affine));
   const std::pair<std::string, tela::TensorView> tensors[] = {
       {"affine", {tela::Dtype::f32, {block_count, 4, 2, heads * head_dim}, bytes.data(), bytes.size()}}};
   tela::write_safetensors(exp.key, tensors);
-  reject([](Scene&) {}, "nonfinite affine map accepted");
+  require(!check::error_of(prepare).empty(), "nonfinite affine map accepted");
+  affine.back() = 0.5f;
+  tela::write_safetensors(exp.key, tensors);
+  auto selection = prepare();
   save_mask(exp, std::string(12, 1));
-  reject([](Scene&) {}, "key on all-fine mask accepted");
+  require(!check::error_of(prepare).empty(), "key on all-fine mask accepted");
+  check::write_text(exp.key, "replaced");
+  Request r = s.request;
+  mixed::pack(r, std::move(selection), s.source);
+  require(r.mixed.grid.rows() == 27 && r.mixed.affine == affine, "packing did not use the validated mask and key");
 }
 
 void probe() {
