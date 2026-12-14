@@ -160,6 +160,7 @@ void verify_pack(const Scene& s, const mixed::Experiment& exp, std::string_view 
     offsets.push_back(7 + int(slots.size()));
   }
   context_rows(7, 19);
+  require(r.mixed.grid.fine_rows() == 4 * std::count(mask.begin(), mask.end(), char(1)), "fine row count");
   require(r.mixed.grid.offsets == offsets && r.layout.positions == packed, "packed offsets or query positions");
   if (exp.packed)
     require(!r.mixed.dual() && r.mixed.coarse_positions.empty(), "shared positions retained dual tables");

@@ -186,7 +186,7 @@ struct Latents {
 
 struct MixedBuffers {
   int* offsets = nullptr;
-  __nv_bfloat16 *fine_rope = nullptr, *coarse_rope = nullptr, *samples = nullptr;
+  __nv_bfloat16 *fine_rope = nullptr, *samples = nullptr;
   float* affine = nullptr;
   int blocks = 0, fine_rows = 0, begin = 0;
   int sample_step = -1, sample_scale = 1, sample_width = 0;

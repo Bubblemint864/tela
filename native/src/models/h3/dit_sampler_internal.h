@@ -57,7 +57,7 @@ struct DitScratchBytes {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode = {});
+                                    const H3Mode& mode = {}, const mixed::Grid* dual = nullptr);
 
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);

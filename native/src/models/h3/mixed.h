@@ -16,6 +16,7 @@ struct Grid {
   std::vector<int> offsets;
   int blocks() const noexcept { return int(offsets.size()) - 1; }
   int rows() const noexcept { return offsets.back() - offsets.front(); }
+  int fine_rows() const noexcept { return 4 * ((rows() - blocks()) / 3); }
   bool fine(int i) const noexcept { return offsets[i + 1] - offsets[i] == 4; }
   int child(int i, int j) const noexcept {
     return ((i / w) * 2 + j / 2) * (2 * w) + 2 * (i % w) + j % 2;

@@ -76,11 +76,10 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     upload(b.mixed.affine, m.affine, stream);
     upload(b.positions, m.fine_positions, stream);
     embed::build_rope(b.positions, int(m.fine_positions.size() / 3), model.weights.inv_freq, b.mixed.fine_rope, stream);
-    upload(b.positions, m.coarse_positions, stream);
-    embed::build_rope(b.positions, int(m.coarse_positions.size() / 3), model.weights.inv_freq, b.mixed.coarse_rope, stream);
   }
-  upload(b.positions, layout.positions, stream);
-  embed::build_rope(b.positions, layout.rows, model.weights.inv_freq, b.rope, stream);
+  const auto& positions = request.mixed.dual() ? request.mixed.coarse_positions : layout.positions;
+  upload(b.positions, positions, stream);
+  embed::build_rope(b.positions, int(positions.size() / 3), model.weights.inv_freq, b.rope, stream);
   init_text_tables(model, text_rows(request), stream);
 
   std::vector<float> t(std::size_t(eval_count) * b.timesteps, 0.f);
@@ -786,23 +785,19 @@ void mixed_slots(const Request& r, Buffers& b, Slots& slots) {
   }
   const auto& state = r.mixed;
   m.blocks = state.grid.blocks();
-  m.fine_rows = 4 * ((state.grid.rows() - m.blocks) / 3);
-  const auto bytes = mixed::workspace_bytes(r.layout.rows, m.blocks, m.fine_rows);
-  if (bytes > b.attn_ws_bytes) {
-    b.attn_scratch_bytes += bytes - b.attn_ws_bytes;
-    b.attn_ws_bytes = bytes;
-  }
+  m.fine_rows = state.grid.fine_rows();
   slots.add(m.offsets, state.grid.offsets.size(), setup, head);
   slots.add(m.affine, state.affine.size(), setup, head);
   slots.add(m.fine_rope, state.fine_positions.size() * rope_freqs * 4, setup, head);
-  slots.add(m.coarse_rope, state.coarse_positions.size() * rope_freqs * 4, setup, head);
 }
 
 void layout_dit_slots(const Model& model, const DitShape& s, const Request* request, const plan::Settings& attention,
                       const H3Mode& mode, Buffers& b, plan::StepCacheState& step_cache, Slots& slots) {
   const plan::Settings mode_attn = apply_skip_reuse(attention, mode.skip_reuse);
+  const auto* dual = request && request->mixed.dual() ? &request->mixed : nullptr;
   const detail::DitScratchBytes sc =
-      detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
+      detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode,
+                                  dual ? &dual->grid : nullptr);
 
   const int inner = heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
@@ -831,8 +826,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_states, std::size_t(s.text) * text_dim, setup, inputs);
   slots.add(b.cond_video, s.cond_video, setup, head);
   slots.add(b.cond_audio, s.cond_audio, setup, head);
-  if (request && (request->capture.active() || request->mixed.dual())) mixed_slots(*request, b, slots);
-  const auto positions = request ? request->mixed.fine_positions.size() : 0;
+  if (request && (request->capture.active() || dual)) mixed_slots(*request, b, slots);
+  const auto positions = dual ? dual->fine_positions.size() : 0;
   slots.add(b.positions, std::max(positions, std::size_t(s.rows) * 3), setup, s.has_dyn_layout ? head : setup);
   slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup, setup);
   slots.add(b.x, s.floats, setup, head);
@@ -841,7 +836,8 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.res_prev, s.hist >= 1 ? s.floats : 0, setup, head);
   slots.add(b.res_prev2, s.hist >= 2 ? s.floats : 0, setup, head);
   slots.add(b.text, std::size_t(s.text) * hidden, setup, head);
-  slots.add(b.rope, std::size_t(s.rows) * 3 * rope_freqs * 4, setup, head);
+  const auto rope_positions = dual ? dual->coarse_positions.size() : std::size_t(s.rows) * 3;
+  slots.add(b.rope, rope_positions * rope_freqs * 4, setup, head);
   slots.add(b.curve, std::size_t(s.steps) * s.timesteps * curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(s.steps) * s.range_count, setup, head);
   slots.add(b.step_curve, std::size_t(s.timesteps) * curve_dim, setup, head);

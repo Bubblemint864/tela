@@ -387,7 +387,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   if (m.offsets) {
     perf::Range nvtx_attn("mixed_attention");
     const auto* key = m.affine ? m.affine + std::size_t(at.block) * 8 * k_inner : nullptr;
-    const mixed::Views view{at.layout->rows, m.begin, m.blocks, m.fine_rows, m.offsets, m.fine_rope, m.coarse_rope, key};
+    const mixed::Views view{at.layout->rows, m.begin, m.blocks, m.fine_rows, m.offsets, m.fine_rope, b.rope, key};
     mixed::attend(view, qkv_full.data, block.q_norm, block.k_norm, b.attn, attn_ws.data, attn_ws.bytes, stream);
     return;
   }
@@ -612,7 +612,7 @@ namespace detail {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode) {
+                                    const H3Mode& mode, const mixed::Grid* dual) {
   const gpu::Precision& precision = model.profile.precision;
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
@@ -630,7 +630,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   const int g_heads = heads / out.head_groups;
   const bool unaliased = out.head_groups > 1;
-  if (out.qkv_chunk > 0) {
+  if (dual) {
+    out.attn_ws = mixed::workspace_bytes(rows, dual->blocks(), dual->fine_rows());
+  } else if (out.qkv_chunk > 0) {
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
     if (attention.variant == plan::Variant::spark)
       out.attn_ws =

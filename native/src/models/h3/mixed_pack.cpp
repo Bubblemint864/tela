@@ -88,7 +88,7 @@ void pack(Request& r, Selection selection, const Switch& source) {
   if (begin < 0 || begin > r.layout.rows - 4 * g.blocks())
     throw std::invalid_argument("mixed-mask: invalid video range");
   log("mixed", std::format("fine_blocks={}/{} target_rows={}/{} context_rows={} key={}",
-                           (g.rows() - g.blocks()) / 3, g.blocks(), g.rows(), 4 * g.blocks(), r.layout.rows - 4 * g.blocks(),
+                           g.fine_rows() / 4, g.blocks(), g.rows(), 4 * g.blocks(), r.layout.rows - 4 * g.blocks(),
                            selection.packed ? "packed" : selection.affine.empty() ? "average_copy" : "affine"));
   if (selection.dropped_rows() == 0) return;
   for (int& offset : g.offsets) offset += begin;
