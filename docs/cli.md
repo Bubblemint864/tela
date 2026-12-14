@@ -1142,6 +1142,8 @@ python3 tools/calibrate_plato_key.py \
 | `--window-rope <mode>` | `local` | Window RoPE mode: `local` or `global` |
 | `--preview <mode>` | `auto` | Live CLI HUD: `auto` on TTY, `on`, or `off` |
 | `--preview-scale <factor>` | `1` | Scale the live still or animated preview to fit the terminal. Also scales the final Kitty image’s 256-pixel longest-edge limit. For example, `--preview-scale 2` allows up to 512 pixels. Accepts `0.5` through `4`. |
+| `--preview-tae <mode\|path>` | `auto` | Optional neural Tiny AutoEncoder (`madebyollin/taehv` `taeh3.safetensors`) for per-step H3 live full-video previews; `auto` discovers `taeh3.safetensors` in `vae_approx/` or `vae/` and falls back to linear projection when absent; `off` disables neural preview |
+| `--preview-fps <fps\|auto>` | `auto` (`24`) | Frame rate for neural `--preview-tae` live video previews in `(0, 24]`. `<= 6` uses 1× temporal stride (fastest), `<= 12` uses 2× temporal stride, and `24`/`auto` uses full 4× temporal upscaling matching MiniMax-H3's `17k+5` frame cadence |
 | `--device <idx>` | `0` | CUDA GPU index |
 
 ---

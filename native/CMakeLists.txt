@@ -326,11 +326,13 @@ add_library(tela_h3_video_vae STATIC
   src/models/h3/video_vae.cpp
   src/models/h3/video_vae_encode.cpp
   src/models/h3/image_vae.cpp
+  src/models/h3/tae.cpp
   src/models/h3/kernels/video_vae_attn.cu
   src/models/h3/kernels/video_vae_patch.cu
   src/models/h3/kernels/video_vae_quant.cu
   src/models/h3/kernels/video_vae_w4a4.cu
   src/models/h3/kernels/image_vae_kernels.cu
+  src/models/h3/kernels/tae.cu
 )
 target_link_libraries(tela_h3_video_vae PUBLIC tela_common)
 tela_apply_warnings(tela_h3_video_vae)
@@ -717,6 +719,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
+  tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline)
   tela_add_test(cpu vram_pick tests/cpu/vram_pick.cpp tela_vram)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp tela_core)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp tela_core)
@@ -841,6 +844,7 @@ if(TELA_TESTS)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit)
+  tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan)
   tela_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp tela_h3_dit)

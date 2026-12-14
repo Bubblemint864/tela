@@ -634,7 +634,8 @@ void PreviewHud::reset_grid_locked(int video_w, int video_h) {
   grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_, scale_);
   ++grid_gen_;
   has_grid_ = true, has_decoded_rgb_ = false;
-  decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear();
+  decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear(), preview_kitty_frames_.clear();
+  anim_period_ms_ = 220;
   anim_idx_ = 0;
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
 }
@@ -814,7 +815,14 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
   auto update_timing_locked = [&] {
     snap_.step = snap_.last_step_idx = ev.step;
     snap_.block = snap_.blocks;
-    snap_.last_step_ms = ev.stage_ms;
+    const auto now = Clock::now();
+    if (ev.stage_ms > 0.0) {
+      snap_.last_step_ms = ev.stage_ms;
+    } else {
+      const double dt_ms = std::chrono::duration<double, std::milli>(now - last_step_t_).count();
+      if (dt_ms > 0.0) snap_.last_step_ms = dt_ms;
+    }
+    last_step_t_ = now;
     if (ev.steps > 0) snap_.steps = ev.steps;
     if (ev.dit_ms >= 0.0) snap_.dit_ms = ev.dit_ms;
     if (ev.step_tflops > 0.0) snap_.step_tflops = ev.step_tflops;
@@ -828,11 +836,48 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
       if (!has_grid_) reset_grid_locked(ev.decoded_w, ev.decoded_h);
       g = grid_;
     }
+    const std::uint8_t* multi_rgb = nullptr;
+    int multi_count = 0, multi_w = 0, multi_h = 0;
+    float multi_fps = 0.f;
+    if (engine_ && tela_get_preview_frames(engine_, &multi_rgb, &multi_count, &multi_w, &multi_h, &multi_fps) == 0 &&
+        multi_rgb && multi_count > 1 && multi_w > 0 && multi_h > 0) {
+      const int max_hud_frames = std::min(multi_count, 16);
+      const std::size_t src_stride = std::size_t(multi_w) * std::size_t(multi_h) * 3;
+      const std::size_t dst_bytes = std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3;
+      std::vector<std::vector<std::uint8_t>> frames(static_cast<std::size_t>(max_hud_frames));
+      std::vector<std::string> kitty_frames;
+      if (kitty_enabled_) kitty_frames.resize(std::size_t(max_hud_frames));
+      for (int i = 0; i < max_hud_frames; ++i) {
+        const int src_i = (max_hud_frames == 1)
+                              ? 0
+                              : int(std::lround(double(i) * double(multi_count - 1) / double(max_hud_frames - 1)));
+        const std::uint8_t* src = multi_rgb + std::size_t(std::clamp(src_i, 0, multi_count - 1)) * src_stride;
+        frames[std::size_t(i)].resize(dst_bytes);
+        downsample_rgb_box(src, multi_w, multi_h, frames[std::size_t(i)].data(), g.px_w(), g.px_h());
+        if (kitty_enabled_) kitty_frames[std::size_t(i)] = build_kitty_preview_apc(src, multi_w, multi_h, g, scale_);
+      }
+      const double clip_s = (multi_fps > 0.f) ? double(multi_count) / double(multi_fps) : 1.0;
+      const int period_ms = std::clamp(int(std::lround((clip_s / double(max_hud_frames)) * 1000.0)), 42, 220);
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        preview_frames_ = std::move(frames);
+        preview_kitty_frames_ = std::move(kitty_frames);
+        anim_period_ms_ = period_ms;
+        if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
+        has_decoded_rgb_ = false;
+        update_timing_locked();
+      }
+      cv_.notify_one();
+      return;
+    }
     std::vector<std::uint8_t> sharp(std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3);
     downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, sharp.data(), g.px_w(), g.px_h());
+    std::string apc;
+    if (kitty_enabled_) apc = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, g, scale_);
     {
       std::lock_guard<std::mutex> lock(mu_);
       decoded_preview_rgb_ = std::move(sharp);
+      if (!apc.empty()) kitty_apc_ = std::move(apc);
       has_decoded_rgb_ = true;
       update_timing_locked();
     }
@@ -1037,18 +1082,22 @@ void PreviewHud::worker_loop() {
     std::uint64_t ggen = 0;
     bool need_project = false, is_redraw = false;
     int lh = 0, lw = 0, lframes = 0;
+    std::string kitty_frame;
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait_for(lock, std::chrono::milliseconds(80), [&] { return !running_ || dirty_; });
+      const auto wait_ms = std::chrono::milliseconds(std::min(80, anim_period_ms_));
+      cv_.wait_for(lock, wait_ms, [&] { return !running_ || dirty_; });
       if (!running_) break;
       const bool anim_tick =
-          !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= k_anim_period);
+          !has_decoded_rgb_ && preview_frames_.size() > 1 &&
+          (Clock::now() - last_anim_t_ >= std::chrono::milliseconds(anim_period_ms_));
       const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
       if (!dirty_ && !periodic && !anim_tick) continue;
       dirty_ = false, snap = snap_, g = grid_, ggen = grid_gen_, is_redraw = has_drawn_;
       snap.elapsed_s = elapsed_sec(render_t0_), snap.stage_elapsed_s = elapsed_sec(stage_t0_);
       if (has_decoded_rgb_ && !decoded_preview_rgb_.empty()) {
         frame_rgb = decoded_preview_rgb_;
+        if (kitty_enabled_ && !kitty_apc_.empty()) kitty_frame = kitty_apc_;
       } else if (has_latent_ && latent_dirty_ && active_buf_ >= 0 && !slot_busy_[std::size_t(active_buf_)] &&
                  pinned_ptr(active_buf_) && latent_frames_ > 0) {
         const std::size_t floats = std::size_t(latent_frames_) * 24u * std::size_t(latent_h_) * std::size_t(latent_w_);
@@ -1062,6 +1111,8 @@ void PreviewHud::worker_loop() {
         }
         if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
         frame_rgb = preview_frames_[anim_idx_];
+        if (kitty_enabled_ && anim_idx_ < preview_kitty_frames_.size())
+          kitty_frame = preview_kitty_frames_[anim_idx_];
       } else {
         frame_rgb = preview_rgb_;
       }
@@ -1088,6 +1139,7 @@ void PreviewHud::worker_loop() {
       }
     }
     write_tty(format_hud(snap, frame_rgb.data(), g.rows, g.cols, term_cols_, is_redraw));
+    if (!kitty_frame.empty()) write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", g.rows, kitty_frame, g.rows));
     {
       std::lock_guard<std::mutex> lock(mu_);
       has_drawn_ = true;

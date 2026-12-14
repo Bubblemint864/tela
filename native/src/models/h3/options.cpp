@@ -399,6 +399,21 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_image_vae = true;
   } else if (key == "audio-vae") {
     set_path(options.audio_vae, key, value);
+  } else if (key == "preview-tae") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none" || low == "0" || low == "false") options.preview_tae.clear();
+    else if (low.empty() || low == "auto") options.preview_tae = "auto";
+    else set_path(options.preview_tae, key, value);
+    options.has_explicit_preview_tae = true;
+  } else if (key == "preview-fps") {
+    const std::string low = ascii_lower(value);
+    if (low.empty() || low == "auto" || low == "full") {
+      options.preview_fps = 0.f;
+    } else {
+      const float fps = positive<float>(key, value, value);
+      if (fps > 24.f) fail(key, value, "preview-fps must be in (0, 24]");
+      options.preview_fps = fps;
+    }
   } else if (key == "refmod") {
     apply_refmod(options, value, state);
   } else if (key == "dwd-adapter") {
@@ -645,6 +660,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"video-vae-decode", K::model_asset, H::deny, R::none, "vae"},
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
+      {"preview-tae", K::model_asset, H::deny, R::none, "vae_approx"},
+      {"preview-fps", K::number, H::allow},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
@@ -876,6 +893,12 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
   return parse::find_first_file(roots, "vae", k_order);
 }
 
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
+  static constexpr std::string_view k_order[1] = {k_taeh3_file};
+  if (const auto hit = parse::find_first_file(roots, "vae_approx", k_order); !hit.empty()) return hit;
+  return parse::find_first_file(roots, "vae", k_order);
+}
+
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
@@ -896,6 +919,13 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
+  if (opts.preview_tae == "auto") {
+    opts.preview_tae = find_default_preview_tae(roots);
+  } else if (!opts.preview_tae.empty()) {
+    const fs::path approx = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", false, emit_log);
+    if (fs::exists(approx)) opts.preview_tae = approx;
+    else opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae", roots, "preview_tae", true, emit_log);
+  }
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {

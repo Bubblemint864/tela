@@ -1220,28 +1220,32 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   const bool defer_sync = run_steps > 1 && !cache.active && request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
-    std::vector<gpu::Event> marks;
-    marks.reserve(std::size_t(run_steps + 1));
-    for (int i = 0; i <= run_steps; ++i) marks.push_back(gpu::Event::create(0));
-    marks[0].record(stream);
+    std::vector<gpu::Event> step_start, step_end;
+    step_start.reserve(std::size_t(run_steps));
+    step_end.reserve(std::size_t(run_steps));
+    for (int i = 0; i < run_steps; ++i) {
+      step_start.push_back(gpu::Event::create(0));
+      step_end.push_back(gpu::Event::create(0));
+    }
     int eval_idx = 0;
     for (int step = 0; step < run_steps; ++step) {
       perf::Range nvtx_step("dit_step");
       const bool sub = has_substep(request.sampler, request.sigmas, step);
+      step_start[std::size_t(step)].record(stream);
       run_one_step(step, eval_idx, sub, false);
+      step_end[std::size_t(step)].record(stream);
       const int done_eval = eval_idx + (sub ? 1 : 0);
       eval_idx += sub ? 2 : 1;
-      marks[std::size_t(step + 1)].record(stream);
       if (model.progress && model.progress->on_step_x0) {
         model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
                                    request.video_t, request.video_h, request.video_w, 0.0, stream);
       }
     }
-    gpu::sync_diagnostic(marks[std::size_t(run_steps)]);
+    gpu::sync_diagnostic(step_end[std::size_t(run_steps - 1)]);
     result.step_ms.reserve(std::size_t(run_steps));
     for (int step = 0; step < run_steps; ++step) {
       float ms = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&ms, marks[std::size_t(step)], marks[std::size_t(step + 1)]));
+      CUDA_CHECK(cudaEventElapsedTime(&ms, step_start[std::size_t(step)], step_end[std::size_t(step)]));
       result.step_ms.push_back(double(ms));
     }
     return;

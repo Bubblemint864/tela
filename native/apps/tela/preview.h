@@ -100,6 +100,7 @@ class PreviewHud {
   PreviewHud& operator=(const PreviewHud&) = delete;
 
   void set_output_name(std::string output_name);
+  void set_engine(tela_engine* engine) noexcept { engine_ = engine; }
   void finish();
   HudSnapshot snapshot() const;
   bool has_decoded_preview() const;
@@ -170,7 +171,10 @@ class PreviewHud {
   std::vector<std::uint8_t> preview_rgb_, decoded_preview_rgb_;
   std::string kitty_apc_;
   std::vector<std::vector<std::uint8_t>> preview_frames_;
+  std::vector<std::string> preview_kitty_frames_;
+  int anim_period_ms_ = 220;
   std::size_t anim_idx_ = 0;
+  tela_engine* engine_ = nullptr;
 
   static constexpr std::size_t k_max_buffered_logs = 256;
   std::mutex log_mu_;

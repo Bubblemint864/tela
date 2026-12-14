@@ -29,6 +29,7 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view k_taeh3_file = "taeh3.safetensors";
 
 inline constexpr dial::Schema k_h3_dial_schema{
     .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};
@@ -59,6 +60,8 @@ struct Options : engine::Options {
   std::filesystem::path video_vae_decode = k_vae_int8_file;
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
+  std::filesystem::path preview_tae = "auto";
+  float preview_fps = 0.f;
   std::vector<refmod::Spec> refmods;
   std::vector<float> dial_condition_bias;
   std::string dial_bias_key;
@@ -86,6 +89,7 @@ struct Options : engine::Options {
   bool has_explicit_video_vae_decode = false;
   bool has_explicit_vae_decode_precision = false;
   bool has_explicit_image_vae = false;
+  bool has_explicit_preview_tae = false;
   bool has_explicit_text_precision = false;
   std::optional<float> av_lambda;
   std::uint64_t keep_int8_blocks_mask = 0;
@@ -116,6 +120,13 @@ inline std::filesystem::path find_default_image_vae(const std::filesystem::path&
   if (models_dir.empty()) return {};
   const parse::ModelRoot root{models_dir, "explicit"};
   return find_default_image_vae(std::span(&root, 1));
+}
+
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots);
+inline std::filesystem::path find_default_preview_tae(const std::filesystem::path& models_dir) {
+  if (models_dir.empty()) return {};
+  const parse::ModelRoot root{models_dir, "explicit"};
+  return find_default_preview_tae(std::span(&root, 1));
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept;

@@ -442,6 +442,25 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
     tela_progress_event ev = r->base;
     ev.stage = TELA_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
     ev.stage_ms = step_ms, ev.denoised = denoised, ev.is_device = is_device ? 1 : 0, ev.cuda_stream = st;
+    if (r->tae && denoised && vt > 0 && vh > 0 && vw > 0) {
+      try {
+        const tae::VideoResult vr = r->tae->decode_video(denoised, is_device, vt, vh, vw, r->tae_fps, st);
+        if (vr.rgb && vr.frame_count > 0 && vr.width > 0 && vr.height > 0) {
+          const int mid = vr.frame_count / 2;
+          const std::size_t fbytes = std::size_t(vr.width) * std::size_t(vr.height) * 3;
+          ev.decoded_rgb = vr.rgb + std::size_t(mid) * fbytes;
+          ev.decoded_w = vr.width, ev.decoded_h = vr.height;
+          if (r->tae_view)
+            *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                            .height = vr.height, .fps = vr.fps};
+        }
+      } catch (const std::exception& err) {
+        log("preview_tae", std::format("disabling TAE preview for this render: {}", err.what()));
+        if (r->tae_view) *r->tae_view = {};
+        r->tae->release_gpu();
+        r->tae = nullptr;
+      }
+    }
     r->fn(r->ctx, &ev);
   };
   model.progress = &dit_progress;
@@ -608,6 +627,12 @@ class H3Pipeline final : public engine::Pipeline {
       b.is_spark = s.eff_attn.variant == plan::Variant::spark ? 1 : 0, b.spark_topk = s.eff_attn.topk;
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
+      preview_tae_view_ = {};
+      if (tae::Decoder* tae = ensure_preview_tae()) {
+        s.relay.tae = tae;
+        s.relay.tae_view = &preview_tae_view_;
+        s.relay.tae_fps = options_.preview_fps;
+      }
     }
 
     {
@@ -689,8 +714,12 @@ class H3Pipeline final : public engine::Pipeline {
     model_.graph_cache.reset();
     park_heaps(model_, stream);
     codecs_.reset();
+    preview_tae_view_ = {};
+    if (preview_tae_) preview_tae_->release_gpu();
     if (stream) gpu::sync_setup(stream);
   }
+
+  engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
 
   void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
 
@@ -734,6 +763,8 @@ class H3Pipeline final : public engine::Pipeline {
     stop_text_prefault();
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{}, codecs_.reset();
+    preview_tae_view_ = {};
+    preview_tae_.reset();
     clear_model_state(model_, true);
     is_ready_ = false;
   }
@@ -876,6 +907,8 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void commit_configure(const ConfigurePlan& plan, ConfigureStage& stage) noexcept {
+    const bool tae_changed = !configured_ || stage.next_options.preview_tae != options_.preview_tae ||
+                             stage.next_options.device != options_.device;
     options_ = std::move(stage.next_options), model_.profile = stage.next_profile;
     model_.vram_budget = options_.vram_budget_bytes, model_.is_oneshot = options_.is_oneshot;
     gpu_name_ = std::move(stage.next_gpu_name);
@@ -883,6 +916,10 @@ class H3Pipeline final : public engine::Pipeline {
     if (stage.next_ref_lora) model_.ref_lora = std::move(*stage.next_ref_lora);
     if (stage.next_codecs) codecs_ = std::move(*stage.next_codecs);
     else if (plan.codecs == CodecAction::reset) codecs_.reset();
+    if (tae_changed) {
+      preview_tae_view_ = {};
+      preview_tae_.reset();
+    }
     if (stage.next_cache) cache_ = std::move(*stage.next_cache);
     if (stage.next_controlnet) model_.controlnet = std::move(*stage.next_controlnet);
     configured_ = true, is_ready_ = true;
@@ -1030,9 +1067,20 @@ class H3Pipeline final : public engine::Pipeline {
     return decoded;
   }
 
+  tae::Decoder* ensure_preview_tae() {
+    if (options_.preview_tae.empty()) return nullptr;
+    if (preview_tae_) return preview_tae_.get();
+    if (!options_.has_explicit_preview_tae && !tae::Decoder::is_taeh3_file(options_.preview_tae)) return nullptr;
+    preview_tae_ = tae::Decoder::load(options_.preview_tae, options_.device);
+    log("preview_tae", std::format("loaded {}", options_.preview_tae.filename().string()));
+    return preview_tae_.get();
+  }
+
   model::Options options_;
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
+  std::unique_ptr<tae::Decoder> preview_tae_;
+  engine::PreviewFramesView preview_tae_view_{};
   engine::Cache cache_;
   std::optional<Safetensors> prefault_text_;
   os::AsyncPrefaulter text_prefaulter_;
