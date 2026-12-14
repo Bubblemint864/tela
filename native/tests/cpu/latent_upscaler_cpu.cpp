@@ -126,6 +126,7 @@ void test_option_grammar_and_colon_splitter() {
   {
     const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
     require(s.mode == model::LatentUpscaleMode::upscale_only, "upscale_only");
+    require(!s.spark_warmup, "warmup override defaults to absent");
     require(std::abs(s.scale - 2.0f) < 1e-6f, "x2");
   }
   const auto toks = parse::split_colon_modifiers(R"(C:\dir\a.safetensors:vae=D:\dir\b.safetensors:x2)");
@@ -133,6 +134,17 @@ void test_option_grammar_and_colon_splitter() {
               toks[2] == "x2",
           "split_colon_modifiers drive letters");
 
+  auto reject = [](std::string_view global, std::string_view spec, std::string_view param) {
+    const std::string arg = "latent-upscaler=" + std::string(spec);
+    const std::string_view args[] = {global, arg};
+    try {
+      (void)model::parse(args);
+    } catch (const parse::ValidationError& e) {
+      require(e.param == param, "wrong error parameter for " + arg);
+      return;
+    }
+    require(false, "accepted invalid options for " + arg);
+  };
   for (std::string_view bad : {
            "up.safetensors:2+1:denoise=0.5",
            "up.safetensors:split=0.72",
@@ -140,14 +152,20 @@ void test_option_grammar_and_colon_splitter() {
            "up.safetensors:2+1:split=0.0",
            "up.safetensors:denoise=0.0",
            "up.safetensors:denoise=1.5",
+           "up.safetensors:x2:spark-warmup=0",
+           "up.safetensors:4+2:spark-warmup=0:spark_warmup=1",
+           "up.safetensors:4+2:spark-warmup=-0.1",
+           "up.safetensors:4+2:spark-warmup=1.01",
+           "up.safetensors:4+2:spark-warmup=nan",
+           "up.safetensors:4+2:spark-warmup=oops",
            "up.safetensors:size=1000x500",
            "up.safetensors:x0",
            "up.safetensors:x2:size=1024x1024",
            "up.safetensors:0+2",
        }) {
-    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
-            std::string("rejected bad spec: ") + std::string(bad));
+    reject("spark-warmup=0.25", bad, "latent-upscaler");
   }
+  reject("spark-warmup=1.1", "up.safetensors:4+2:spark-warmup=0", "spark-warmup");
 
   cli::output_name::Spec ospec{};
   ospec.output = "pass1_%seed%.safetensors";
@@ -205,7 +223,10 @@ void test_validation_guards_and_http_policy() {
     const engine::Options common = engine::parse(v);
     const model::Options mo = model::parse(common);
     const model::StepHead head{};
-    const auto plan62 = models::h3::plan_two_stage_schedule(mo, head);
+    auto effective = mo.attention;
+    effective.warmup = 0.75f;
+    const auto plan62 = models::h3::plan_two_stage_schedule(mo, head, effective);
+    require(plan62.stage2_attention == effective, "inherit effective attention without a modifier");
     require(plan62.active && plan62.stage1_stop_after_step == 6 && plan62.stage1_knots.size() == 9 &&
                 plan62.stage2_knots.size() == 3,
             "6+2 with --steps 8 plans 6+2 schedule cleanly");
@@ -215,10 +236,39 @@ void test_validation_guards_and_http_policy() {
     const engine::Options common = engine::parse(v);
     const model::Options mo = model::parse(common);
     const model::StepHead head{};
-    const auto plan21s = models::h3::plan_two_stage_schedule(mo, head);
+    const auto plan21s = models::h3::plan_two_stage_schedule(mo, head, mo.attention);
     require(plan21s.active && plan21s.stage1_stop_after_step == 2 && std::abs(plan21s.split_sigma - 0.72f) < 1e-6f &&
                 plan21s.stage2_knots.size() == 2,
             "2+1:split=0.72 with --steps 3 plans cleanly");
+  }
+  {
+    const std::string_view args[] = {"latent-upscaler=up.safetensors:4+2:x2:spark-warmup=0", "spark=on",
+                                     "spark-warmup=0.25", "spark-topk=0.3"};
+    const model::Options opts = model::parse(args);
+    auto effective = opts.attention;
+    effective.reuse_blocks = 5;
+    const auto split = models::h3::plan_two_stage_schedule(opts, {}, effective);
+    require(plan::warmup_steps(effective, 6) == 2 && plan::warmup_steps(split.stage2_attention, 2) == 0,
+            "override applies only after the split");
+    effective.warmup = 0.f;
+    require(split.stage2_attention == effective, "retain all other effective settings");
+  }
+  {
+    const std::string_view args[] = {"latent-upscaler=up.safetensors:4+2:spark-warmup=0.5", "spark=on"};
+    const model::Options opts = model::parse(args);
+    const auto split = models::h3::plan_two_stage_schedule(opts, {}, opts.attention);
+    const plan::Layout layout{16384, {{0, 16384, true}}, {}, 16384};
+    require(plan::is_dense_step(split.stage2_attention, {0, 2, 0, model::block_count, &layout}) &&
+                !plan::is_dense_step(split.stage2_attention, {1, 2, 0, model::block_count, &layout}),
+            "half warmup permits Spark only on the second refinement step");
+  }
+  {
+    const std::string_view args[] = {"latent-upscaler=up.safetensors:spark-warmup=1:denoise=0.45", "spark=off",
+                                     "knots=1,0.8,0.5,0"};
+    const model::Options opts = model::parse(args);
+    const auto refine = models::h3::plan_two_stage_schedule(opts, {}, opts.attention);
+    require(refine.stage2_attention.warmup == 1.f && refine.stage2_attention.variant == plan::Variant::dense,
+            "refine warmup cannot enable Spark");
   }
 }
 
@@ -263,7 +313,7 @@ void test_probe_slab_schedule_and_audio_math() {
   {
     const std::string_view p21[] = {"latent-upscaler=up.safetensors:2+1"};
     const model::Options o = model::parse(p21);
-    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head, o.attention);
     require(plan.stage1_knots.size() == 4 && plan.stage1_stop_after_step == 2, "2+1 knots");
     require(std::abs(plan.split_sigma - 0.75f) < 1e-4f, "2+1 default split 0.75");
     require(plan.stage2_knots.size() == 2 && std::abs(plan.stage2_knots[0] - 0.75f) < 1e-4f &&
@@ -273,14 +323,14 @@ void test_probe_slab_schedule_and_audio_math() {
   {
     const std::string_view p31[] = {"latent-upscaler=up.safetensors:3+1"};
     const model::Options o = model::parse(p31);
-    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head, o.attention);
     require(plan.stage1_knots.size() == 5 && plan.stage1_stop_after_step == 3, "3+1 knots");
     require(std::abs(plan.split_sigma - 0.6666667f) < 1e-4f, "3+1 default split 0.6667");
   }
   {
     const std::string_view p21s[] = {"latent-upscaler=up.safetensors:2+1:split=0.72"};
     const model::Options o = model::parse(p21s);
-    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head, o.attention);
     require(std::abs(plan.split_sigma - 0.72f) < 1e-6f && plan.stage2_knots.size() == 2 &&
                 std::abs(plan.stage2_knots[0] - 0.72f) < 1e-6f,
             "custom split=0.72");

@@ -527,6 +527,11 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 #   :x<scale>       scale factor instead of an absolute WxH target
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
 #   :denoise=<d>    refine mode: reuse an existing latent canvas, denoise it by d, no extra steps
+#   :spark-warmup=<fraction>  override --spark-warmup for the high-resolution steps only (0 to 1).
+#                   Requires split or refine mode. Omit to use the global fraction in both stages.
+#                   With --spark on, :4+2:x2:spark-warmup=0 allows sparse attention from the
+#                   first 2× step. This changes pixels. Size and layout checks still apply.
+#                   A global --spark-warmup 0 already skips warmup in both stages.
 #   off | none      disable
 # Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
 # --stop-after-step or --resume-step.

@@ -118,7 +118,8 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   }
 }
 
-TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head) {
+TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head,
+                                     const plan::Settings& attention) {
   const model::LatentUpscalerSpec& spec = opts.latent_upscaler;
   TwoStagePlan p{};
   if (!spec.active()) return p;
@@ -128,6 +129,8 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
     p.stage1_knots = opts.pack.knots;
     return p;
   }
+  p.stage2_attention = attention;
+  p.stage2_attention.warmup = spec.spark_warmup.value_or(attention.warmup);
   if (spec.mode == model::LatentUpscaleMode::refine) {
     p.stage1_knots = opts.pack.knots;
     p.stage2_knots = engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise, opts.pack.shift_video);
@@ -175,7 +178,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
       }))
     throw engine::ValidationError("--extend cannot be combined with --latent-upscaler (use --extend <clip>:soft)",
                                   "extend");
-  s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
+  s.two_stage = plan_two_stage_schedule(opts, model.weights.head, s.eff_attn);
   const auto [w2, h2] = resolve_upscale_target_size(opts.latent_upscaler, s.geometry.width, s.geometry.height);
   s.two_stage.target_width = w2;
   s.two_stage.target_height = h2;
@@ -202,8 +205,8 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   }
   const engine::Geometry g2 = engine::geometry(eff2, pack2, (drop_kf || s.keyframes.empty()) ? nullptr : &s.keyframes);
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
-  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, s.eff_attn, steps2,
-                                                    eff2.cfg_scale, !opts.dwd_adapter.empty());
+  const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, s.two_stage.stage2_attention,
+                                                    steps2, eff2.cfg_scale, !opts.dwd_adapter.empty());
   engine::check_render_compat(
       g2, wplan2,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
@@ -288,6 +291,10 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff.height = s.two_stage.target_height;
   s.eff.seed += 1;
   s.eff_pack.knots = s.two_stage.stage2_knots;
+  s.eff_attn = s.two_stage.stage2_attention;
+  if (opts.latent_upscaler.spark_warmup)
+    log("[tela:perf]", std::format("event=latent_refine spark_requested={} warmup={:g}",
+                                   s.eff_attn.variant == plan::Variant::spark ? "on" : "off", s.eff_attn.warmup));
   s.eff_pack.denoise = 1.0f;
   s.eff_pack.resume_step = 0;
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refine &&
