@@ -83,6 +83,7 @@ TESTS=(
   "test_relayvsr_ops"
   "test_relayvsr_dit_and_flash_vae"
   "test_h3_latent_upscaler"
+  "test_h3_mixed"
   "test_kernels_controlnet"
   "test_guidance_kernels"
 )
@@ -92,9 +93,11 @@ PASSED=0
 SKIPPED=0
 FAILED=0
 
+# Match CTest's working directory for build-relative fixture paths.
+cd -- "${BUILD_DIR}"
 for entry in "${TESTS[@]}"; do
   read -r -a parts <<< "${entry}"
-  bin="${BUILD_DIR}/${parts[0]}"
+  bin="./${parts[0]}"
   args=("${parts[@]:1}")
   if [[ ! -x "${bin}" ]]; then
     echo "error: missing test binary: ${bin} (build with -DTELA_TESTS=ON)" >&2
