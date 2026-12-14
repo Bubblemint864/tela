@@ -50,6 +50,10 @@ Time ordinary and experimental paths on the same GPU, controlling cache settings
 
 ## Track a moving region from the guide
 
+**Quality warning.** A tight face-only mask produced smeared eyes and duplicated facial features from the first frame in both 56-frame Ref2VA tests (Shanghai and Courtyard). Adding two neighboring tiles on each side still blurred the Courtyard face and left dark patches over both eyes in the Shanghai follow-up on a different GPU. The whole-person mask preserved the face better in these tests, with visible changes to the eyes and background. There is no demonstrated gain in facial detail over full-grid 2× refinement.
+
+Inspect synchronized native-resolution face crops across the full sequence. Verify the input mask against the guide and review the eyes, mouth, head boundary and hand occlusions. Face detection succeeded on all 56 frames of the damaged Shanghai clip. Full-frame luma SSIM also ranked the damaged face-only clip above the whole-person version (0.898 versus 0.862). Neither measure is a sufficient quality check.
+
 Use the masks from the same cv-tools motion guide supplied to H3. This example follows the person, face and hair in the 30 fps Shanghai guide. It samples 56 output frames at 24 fps and marks a parent as fine when any selected pixel overlaps it during the corresponding H3 latent span.
 
 ```bash
