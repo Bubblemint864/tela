@@ -6,6 +6,7 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/mixed.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -70,6 +71,7 @@ struct Options : engine::Options {
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
+  mixed::Experiment mixed;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;
   std::filesystem::path plato_key;

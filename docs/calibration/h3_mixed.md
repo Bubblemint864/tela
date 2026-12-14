@@ -1,0 +1,62 @@
+# Experimental H3 mixed-resolution refinement
+
+This experiment asks whether H3 can retain fine detail on a moving face when the background receives fewer video tokens. It is opt-in. It changes pixels and can change generated audio. Evaluate the mouth, eyes, masked boundary, background motion and audio before accepting any speed result.
+
+## What runs
+
+The [upstream MPEG-Diffusion implementation](https://github.com/Roblox/MPEG-Diffusion/tree/43850c915dc409601eb9988656b6958dbcbdca68) targets Wan. Its complete recipe trains resolution maps, a region predictor, a latent mixer and the transformer. This independent H3 implementation reuses the 2×2 grouping, variance-preserving noise pooling, switch prediction and two attention views. H3 uses its own weights, joint attention, LCM sampler, audio and 3D latent upscaler. Wan checkpoints cannot be loaded here.
+
+For a 736×1312 input, each latent time has 41×23 parent blocks. A selected parent becomes four fine tokens in a 1472×2624 output. Each unselected parent remains one coarse token. The video sequence has `parents + 3 × selected` rows, plus the unchanged text, reference and audio context.
+
+* `--mixed-attention dual` uses separate attention passes for the fine and coarse queries. Text, references and audio query the coarse view. Fine queries see a fine grid of keys and values. Coarse queries see a coarse grid. Without a fitted key, the missing children repeat their parent and missing parents average the children. This caused severe ghosting in the 4+2 Whisper test.
+* `--mixed-attention packed` uses regular H3 attention on the shorter sequence. The parent takes the centroid of its children's rotary positions. No fitted key is used.
+* `--mixed-switch predict` adds a coarse evaluation at the split sigma. Both tracks receive correlated noise. This follows the extra prediction at the [upstream switch](https://github.com/Roblox/MPEG-Diffusion/blob/43850c915dc409601eb9988656b6958dbcbdca68/mpeg_diffusion/wan/pipeline.py#L179-L189).
+* `--mixed-switch reuse` works with packed attention. It reuses the last coarse prediction and re-noises each scale at the split sigma. An ordinary 4+2 and this variant both evaluate six times.
+* A mask without explicit mode flags selects dual and predict. All-fine masks bypass mixing, allowing a full-grid timing control with the same switch. To exercise the dual kernel on nearly dense data, set exactly one corner block to zero.
+
+After sampling, the upscaler receives the final coarse background and the saved switch estimates at the fine positions. The final fine predictions overwrite the selected areas before VAE decoding. This approximation can influence nearby background pixels through the upscaler's receptive field. There is no trained seam correction.
+
+## Reproduce the 73-frame test
+
+Use the unmodified files from [canonical scene 4](canonical_scenes.md) under `$CANONICAL`. Set `$MODELS` to the model root and `$UP` to the BF16 H3 latent upscaler checkpoint. The mask below uses a fixed region in coarse image coordinates, so a separate draft render is unnecessary. The Python utilities use NumPy and safetensors. The mask tool also uses OpenCV.
+
+```bash
+python3 tools/h3_mixed_face.py --box 169 366 375 417 --size 736 1312 --frames 73 --out face73.safetensors
+
+common=(build/tela render --models "$MODELS"
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors
+  --quant dit=int8 --quant text=int8
+  --ref "$CANONICAL/refs/cara-face.png" --ref-tokens full
+  --prompt "@$CANONICAL/prompts/04_cara_bed_whisper_ugc.txt"
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch
+  --lora MMH3-RealismSlider-V1.safetensors:1.0:branch
+  --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0
+  --size 736x1312 --audio generate --seed 42 --frames 73
+  --encode-cache off --spark off --cuda-graph off --qkv-chunk off
+  --latent-upscaler "$UP:4+2:x2" --crf 0 --pix-fmt yuv444p)
+
+/usr/bin/time -v "${common[@]}" -o ordinary.mp4
+/usr/bin/time -v "${common[@]}" --mixed-mask face73.safetensors \
+  --mixed-attention packed --mixed-switch reuse -o packed.mp4
+```
+
+The example selects 6,336 of 20,746 parents, yielding 39,754 of 82,984 target rows. With a matching guide, substitute `--guide path.mp4` for `--box X Y W H`. The tool tracks the largest detected frontal face, interpolates misses, pads the face and combines neighboring frames. It does not track identity across people. Include mask acquisition and any draft generation when reporting time from an initial image. The mask is a U8 safetensors tensor named `mask`, shaped `[latent_frames, coarse_height/32, coarse_width/32]`, containing only 0 and 1.
+
+Use single-window, unguided LCM with an explicit split, 2× enlargement and a terminal sigma of zero. Mixed runs disable Spark, graph replay, reference reuse and step caching. Calibration and dual attention require full QKV. Packed attention can use the regular chunking policy. Time ordinary and experimental paths on the same GPU, controlling cache settings, model residency, prompt, references, audio, sequence length, output geometry and quantization. Compare CLI wall time through export separately from `sample_ms`. Capture runs add I/O and memory pressure and must be excluded from timing.
+
+## Fit a separate H3 K/V key
+
+Use the canonical Ref2VA settings for Crush, Night car and Whisper. Add `--mixed-capture DIR` to a 4+2 upscaler run without any mixed mask, using a fresh directory per scene. Each capture records 128 groups in every layer at the switch and writes 875 MiB in BF16. The keys have already passed RMS normalization and have no rotary phase yet. Values are raw.
+
+```bash
+python3 tools/fit_h3_mixed.py --train crush night --test whisper --out ref2va.safetensors >errors.json
+"${common[@]}" --mixed-mask face73.safetensors --mixed-key ref2va.safetensors -o dual.mp4
+```
+
+The exported key contains four per-layer, per-channel affine maps in FP32. It is separate from Tela's PLATO key interface. The loss is regularized toward the identity. Training uses the supplied training groups only. Keep captures from different checkpoints, timesteps and precisions separate. A lower feature error does not establish video quality.
+
+## Verification
+
+Run the native `h3_mixed_masks` CPU test and `h3_mixed` CUDA test, plus `python3 scripts/test_fit_h3_mixed.py` and `python3 scripts/test_h3_mixed_face.py`. The CUDA test compares small edge cases against an independent double-precision attention reference. The CPU test exercises reordered context, both layouts, noise coupling, malformed masks and keys, and unchanged state on failure.
+
+For the temporal packing test, point `tools/h3_mixed_masks.py` at a DAVIS 2017 TrainVal archive and the pinned upstream checkout as shown in its docstring. This checks integer indexing against Wan on real object masks. It does not generate videos or measure visual quality.

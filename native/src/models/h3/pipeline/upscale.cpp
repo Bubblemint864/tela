@@ -68,6 +68,25 @@ std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec&
 
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common) {
   const auto& lu = parsed.latent_upscaler;
+  if (parsed.mixed.reuse_switch && !parsed.mixed.packed)
+    throw engine::ValidationError("reusing the switch requires packed attention", "mixed-switch");
+  if (parsed.mixed.packed && (parsed.mixed.mask.empty() || !parsed.mixed.key.empty()))
+    throw engine::ValidationError("packed attention requires a mask and cannot use a K/V key", "mixed-attention");
+  if (!parsed.mixed.key.empty() && parsed.mixed.mask.empty())
+    throw engine::ValidationError("mixed-key requires mixed-mask", "mixed-key");
+  if (parsed.mixed.enabled()) {
+    if (!parsed.mixed.capture.empty() && !parsed.mixed.mask.empty())
+      throw engine::ValidationError("use dense calibration or a mixed mask separately", "mixed-capture");
+    if (!lu.active() || lu.mode != model::LatentUpscaleMode::split || lu.stage2_steps < 1 ||
+        lu.split_sigma > 0 || lu.width || lu.scale != 2.f || parsed.pack.sampler != model::Sampler::lcm)
+      throw engine::ValidationError("mixed resolution requires LCM and --latent-upscaler <name>:N+M:x2 with M >= 1",
+                                    "latent-upscaler");
+    if (parsed.window_frames > 0 || !parsed.controlnet.path.empty() || !parsed.dwd_adapter.empty() ||
+        !parsed.canvas.empty() || parsed.pack.keyframe_until > 0 || !parsed.capture_hessians.empty() ||
+        parsed.cfg_scale > 1.f || !parsed.pack.guidance.is_default() || common.preview == engine::PreviewMode::on)
+      throw engine::ValidationError("mixed resolution requires one window, CFG 1, no control, DWD, edit or preview",
+                                    "mixed-mask");
+  }
   if (lu.active() && common.upscaler.has_value())
     throw engine::ValidationError("latent-upscaler: cannot be combined with pixel --upscaler", "latent-upscaler");
   if (parsed.stop_after_step > 0 && common.upscaler.has_value())
@@ -166,6 +185,11 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
     p.stage1_knots = full;
     p.stage2_knots.assign(full.begin() + s1, full.end());
   }
+  if (opts.mixed.enabled()) {
+    if (p.stage2_knots.empty() || p.stage2_knots.back() != 0.f)
+      throw engine::ValidationError("mixed resolution requires a schedule ending at zero", "knots");
+    if (!opts.mixed.reuse_switch) ++p.stage1_stop_after_step;
+  }
   return p;
 }
 
@@ -176,6 +200,15 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     throw engine::ValidationError("--extend cannot be combined with --latent-upscaler (use --extend <clip>:soft)",
                                   "extend");
   s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
+  if (opts.mixed.enabled()) {
+    if (s.eff_pack.sampler != model::Sampler::lcm || !s.eff_pack.guidance.is_default() || s.eff.cfg_scale > 1.f)
+      throw engine::ValidationError("mixed resolution requires explicit LCM without guidance", "sampler");
+    if (!opts.mixed.capture.empty() && !std::filesystem::create_directory(opts.mixed.capture))
+      throw engine::ValidationError("mixed-capture requires a fresh directory", "mixed-capture");
+    log("[tela:perf]", std::format("event=mixed_resolution attention={} switch={} qkv_chunk={} graph=off spark=off cache=off",
+        opts.mixed.packed ? "packed" : opts.mixed.capture.empty() ? "dual" : "capture",
+        opts.mixed.reuse_switch ? "reuse" : "predict", s.eff_attn.qkv_chunk));
+  }
   const auto [w2, h2] = resolve_upscale_target_size(opts.latent_upscaler, s.geometry.width, s.geometry.height);
   s.two_stage.target_width = w2;
   s.two_stage.target_height = h2;
@@ -219,17 +252,10 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .guide_clips = opts.guide_clips});
 }
 
-bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                                model::Result& stage1_res, cudaStream_t stream, RenderState& s,
-                                engine::RenderResult& out) {
-  if (!s.two_stage.active) return false;
-
-  const int t = s.request.video_t;
-  const int h1 = s.request.video_h;
-  const int w1 = s.request.video_w;
+std::vector<float> enlarge(const model::Options& opts, model::Model& model, RenderState& s,
+                           const std::vector<float>& coarse, int t, int h1, int w1, cudaStream_t stream) {
   const int h2 = s.two_stage.target_height / 16;
   const int w2 = s.two_stage.target_width / 16;
-
   model.arena.release();
   if (model.graph_cache) model.graph_cache->clear();
 
@@ -255,10 +281,10 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   std::vector<float> video_up;
   {
     perf::Range nvtx_up("latent_upscale");
-    video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, stage1_res.video, t, h1, w1, h2, w2,
+    video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, coarse, t, h1, w1, h2, w2,
                                               exec, stream);
   }
-  s.upscale_ms = since_ms(up_t0);
+  s.upscale_ms += since_ms(up_t0);
   s.dit_peak_bytes = std::max(s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity());
   log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
                                      s.upscale_ms));
@@ -266,6 +292,30 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   model.arena.release();
   if (model.graph_cache) model.graph_cache->clear();
 
+  return video_up;
+}
+
+void finish_mixed(const model::Options& opts, model::Model& model, RenderState& s, model::Result& result,
+                  cudaStream_t stream) {
+  const auto& g = s.request.mixed.grid;
+  model::mixed::scatter(g, result.video, false, s.mixed.coarse);
+  auto fine = enlarge(opts, model, s, s.mixed.coarse, g.t, g.h * model::patch, g.w * model::patch, stream);
+  model::mixed::scatter(g, result.video, true, fine);
+  result.video = std::move(fine);
+}
+
+bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                                model::Result& stage1_res, cudaStream_t stream, RenderState& s,
+                                engine::RenderResult& out) {
+  if (!s.two_stage.active) return false;
+
+  const int t = s.request.video_t;
+  const int h1 = s.request.video_h;
+  const int w1 = s.request.video_w;
+  const int h2 = s.two_stage.target_height / 16;
+  const int w2 = s.two_stage.target_width / 16;
+
+  auto video_up = enlarge(opts, model, s, stage1_res.video, t, h1, w1, stream);
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) {
     stage1_res.video = std::move(video_up);
     s.request.video_h = h2;
@@ -310,6 +360,13 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     s.canvas.encoded.audio_t = s.request.audio_t;
   }
 
+  if (!opts.mixed.mask.empty()) {
+    s.mixed.coarse = std::move(stage1_res.video);
+    s.mixed.noisy = std::move(stage1_res.switch_video);
+    const auto& layout = s.request.layout;
+    const auto first = layout.positions.begin() + 3LL * layout.engine_row[layout.segments.back().begin];
+    s.mixed.positions.assign(first, first + 3LL * (layout.segments.back().end - layout.segments.back().begin));
+  }
   engine::Encoded enc2 = std::move(*s.stage2_encoded);
   s.stage2_encoded.reset();
   const bool drop_kf = s.eff_pack.keyframe_until > 0.f && s.eff_pack.knots.front() < s.eff_pack.keyframe_until;
@@ -339,6 +396,12 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);
+  if (opts.mixed.enabled() && s.wplan.is_windowed())
+    throw engine::ValidationError("mixed resolution does not support windowed refinement", "mixed-mask");
+  s.request.mixed_experiment = opts.mixed.enabled();
+  if (!opts.mixed.capture.empty()) s.request.capture = {opts.mixed.capture / "fine.bf16", 0, 2};
+  if (opts.mixed.reuse_switch) engine::renoise_switch(s.request, s.mixed);
+  if (!opts.mixed.mask.empty()) model::mixed::pack(s.request, opts.mixed, s.mixed);
   if (!s.wplan.is_windowed()) {
     s.request.dwd_adapter = opts.dwd_adapter;
     s.request.stop_after_step = 0;

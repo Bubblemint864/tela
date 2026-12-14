@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdio>
 #include <format>
 #include <functional>
 #include <limits>
@@ -69,6 +70,15 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   const int eval_count = int(evals.size());
   Buffers& b = model.buffers;
 
+  if (request.mixed.dual()) {
+    const auto& m = request.mixed;
+    upload(b.mixed.offsets, m.grid.offsets, stream);
+    upload(b.mixed.affine, m.affine, stream);
+    upload(b.positions, m.fine_positions, stream);
+    embed::build_rope(b.positions, int(m.fine_positions.size() / 3), model.weights.inv_freq, b.mixed.fine_rope, stream);
+    upload(b.positions, m.coarse_positions, stream);
+    embed::build_rope(b.positions, int(m.coarse_positions.size() / 3), model.weights.inv_freq, b.mixed.coarse_rope, stream);
+  }
   upload(b.positions, layout.positions, stream);
   embed::build_rope(b.positions, layout.rows, model.weights.inv_freq, b.rope, stream);
   init_text_tables(model, text_rows(request), stream);
@@ -760,6 +770,34 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   return s;
 }
 
+void mixed_slots(const Request& r, Buffers& b, Slots& slots) {
+  auto& m = b.mixed;
+  m.begin = r.layout.engine_row.at(r.layout.segments.back().begin);
+  if (b.qkv_chunk) throw std::logic_error("mixed resolution needs full QKV");
+  if (r.capture.active()) {
+    m.sample_step = r.capture.step;
+    m.sample_scale = r.capture.scale;
+    const int pixels = 2 * m.sample_scale;
+    m.sample_width = r.video_w / pixels;
+    m.blocks = r.video_t * (r.video_h / pixels) * m.sample_width;
+    m.sample_elems = std::size_t(mixed::k_samples) * m.sample_scale * m.sample_scale * 2 * heads * head_dim;
+    slots.add(m.samples, block_count * m.sample_elems, setup, head);
+    return;
+  }
+  const auto& state = r.mixed;
+  m.blocks = state.grid.blocks();
+  m.fine_rows = 4 * ((state.grid.rows() - m.blocks) / 3);
+  const auto bytes = mixed::workspace_bytes(r.layout.rows, m.blocks, m.fine_rows);
+  if (bytes > b.attn_ws_bytes) {
+    b.attn_scratch_bytes += bytes - b.attn_ws_bytes;
+    b.attn_ws_bytes = bytes;
+  }
+  slots.add(m.offsets, state.grid.offsets.size(), setup, head);
+  slots.add(m.affine, state.affine.size(), setup, head);
+  slots.add(m.fine_rope, state.fine_positions.size() * rope_freqs * 4, setup, head);
+  slots.add(m.coarse_rope, state.coarse_positions.size() * rope_freqs * 4, setup, head);
+}
+
 void layout_dit_slots(const Model& model, const DitShape& s, const Request* request, const plan::Settings& attention,
                       const H3Mode& mode, Buffers& b, plan::StepCacheState& step_cache, Slots& slots) {
   const plan::Settings mode_attn = apply_skip_reuse(attention, mode.skip_reuse);
@@ -793,7 +831,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.text_states, std::size_t(s.text) * text_dim, setup, inputs);
   slots.add(b.cond_video, s.cond_video, setup, head);
   slots.add(b.cond_audio, s.cond_audio, setup, head);
-  slots.add(b.positions, std::size_t(s.rows) * 3, setup, s.has_dyn_layout ? head : setup);
+  if (request && (request->capture.active() || request->mixed.dual())) mixed_slots(*request, b, slots);
+  const auto positions = request ? request->mixed.fine_positions.size() : 0;
+  slots.add(b.positions, std::max(positions, std::size_t(s.rows) * 3), setup, s.has_dyn_layout ? head : setup);
   slots.add(b.curve_t, std::size_t(s.steps) * s.timesteps, setup, setup);
   slots.add(b.x, s.floats, setup, head);
   slots.add(b.x_in, s.floats, setup, head);
@@ -974,6 +1014,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
 
   int chosen_idx = plan.picked.index;
   int resident = plan.has_blocks ? plan.picked.resident_blocks : block_count;
+  if (chosen_idx < 0 && request.mixed_experiment)
+    throw std::runtime_error("mixed resolution exceeds the available VRAM budget, use a shorter clip");
   if (chosen_idx < 0) {
     chosen_idx = 0;
     std::size_t best_peak = std::numeric_limits<std::size_t>::max();
@@ -1092,7 +1134,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
   const bool early_stop = request.stop_after_step > 0;
-  if (early_stop && request.stop_after_step >= steps)
+  if (early_stop && request.stop_after_step >= steps && !(request.save_switch && request.stop_after_step == steps))
     throw std::runtime_error("sampler: stop_after_step must be in [1, steps - 1]");
   const int run_steps = early_stop ? request.stop_after_step : steps;
   const int eval_count = int(evals.size());
@@ -1375,10 +1417,13 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     perf::state().l2_pin.record_off(model.profile.facts.persisting_l2_max == 0 ? "unsupported" : "not_enabled");
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
+  if (request.save_switch && !request.capture.active()) result.switch_video.resize(video_floats);
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
   {
     gpu::StreamSyncGuard d2h_guard{stream};
+    if (!result.switch_video.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.switch_video.data(), b.x, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1388,6 +1433,16 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     d2h_guard.dismiss();
   }
 
+  if (request.capture.active()) {
+    const std::size_t count = b.mixed.sample_elems * block_count;
+    std::vector<__nv_bfloat16> data(count);
+    CUDA_CHECK(cudaMemcpyAsync(data.data(), b.mixed.samples, count * sizeof(data[0]), cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    const auto close_file = [](std::FILE* fp) { std::fclose(fp); };
+    std::unique_ptr<std::FILE, decltype(close_file)> file(os::open_file_write(request.capture.output));
+    if (!file || std::fwrite(data.data(), sizeof(data[0]), count, file.get()) != count || std::fflush(file.get()))
+      throw std::runtime_error("mixed-capture: cannot save K/V samples");
+  }
   if (has_dwd && dwd_capture.video_h != nullptr)
     run_dwd_head(model, request, dwd_capture, cfg, result, stream);
   return result;

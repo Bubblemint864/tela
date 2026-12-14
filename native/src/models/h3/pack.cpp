@@ -1405,6 +1405,20 @@ void validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int t
   }
 }
 
+void renoise_switch(const model::Request& fine, model::mixed::Switch& source) {
+  const model::mixed::Grid grid{fine.video_t, fine.video_h / (2 * patch), fine.video_w / (2 * patch), {}};
+  const auto noise = model::mixed::pool(grid, fine.noise_video);
+  if (source.coarse.size() != noise.size() || fine.sigmas.empty())
+    throw std::invalid_argument("mixed-switch: incompatible coarse latent");
+  source.noisy = noise_scaling(fine.sigmas.front(), noise, source.coarse);
+}
+
+void couple_switch_noise(model::Request& r, int step, std::uint64_t seed) {
+  const auto noise = normal(4 * r.video.size(), seed, noise_video_stream);
+  const model::mixed::Grid grid{r.video_t, r.video_h / patch, r.video_w / patch, {}};
+  r.step_noise_video.at(step - 1) = model::mixed::pool(grid, noise);
+}
+
 layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg) {
   if (cond_layout.segments.empty() || cond_layout.segments.front().kind != Kind::text)
     fail("build_uncond_layout: conditional layout must begin with a text segment");

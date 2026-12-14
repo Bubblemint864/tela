@@ -68,31 +68,29 @@ __device__ __forceinline__ void load_reuse_kv_part(const std::int8_t* base, std:
   unpack_s8x4(*reinterpret_cast<const uint32_t*>(base + slot * head_dim + 4 * lane), sc, out);
 }
 
-__device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat16* norm, const __nv_bfloat16* rope,
-                                                float eps, int e, int lane) {
+__device__ __forceinline__ void apply_norm(float (&x)[4], const __nv_bfloat16* norm, float eps, int lane) {
   float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
 #pragma unroll
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
   const float r = rsqrtf(ss * (1.f / head_dim) + eps);
   float w[4];
   unpack_bf16x4(*reinterpret_cast<const uint2*>(norm + 4 * lane), w);
-  float n[4], m[4];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) n[i] = x[i] * r * w[i];
+  for (int i = 0; i < 4; ++i) x[i] = x[i] * r * w[i];
+}
+
+__device__ __forceinline__ void apply_rope(float (&x)[4], const __nv_bfloat16* rope, int e, int lane) {
+  float m[4];
   const int partner = lane < 12 ? lane + 12 : lane < 24 ? lane - 12 : lane;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) m[i] = __shfl_sync(0xffffffffu, n[i], partner);
-  if (lane >= 24) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) x[i] = n[i];
-    return;
-  }
+  for (int i = 0; i < 4; ++i) m[i] = __shfl_sync(0xffffffffu, x[i], partner);
+  if (lane >= 24) return;
 
   const uint4* t = reinterpret_cast<const uint4*>(rope + e * 192LL + 16 * (lane % 12));
   const bool is_low = lane < 12;
   auto apply_pair = [&](uint32_t row, int i) {
     const float a = __uint_as_float(row << 16), b = __uint_as_float(row & 0xffff0000u);
-    x[i] = is_low ? a * n[i] + b * m[i] : a * m[i] + b * n[i];
+    x[i] = is_low ? a * x[i] + b * m[i] : a * m[i] + b * x[i];
   };
   const uint4 t0 = t[0];
   apply_pair(is_low ? t0.x : t0.y, 0);
@@ -100,6 +98,12 @@ __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat
   const uint4 t1 = t[1];
   apply_pair(is_low ? t1.x : t1.y, 2);
   apply_pair(is_low ? t1.z : t1.w, 3);
+}
+
+__device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat16* norm, const __nv_bfloat16* rope,
+                                                float eps, int e, int lane) {
+  apply_norm(x, norm, eps, lane);
+  apply_rope(x, rope, e, lane);
 }
 
 __device__ __forceinline__ long long kv_stride_of(const Source& src) noexcept {

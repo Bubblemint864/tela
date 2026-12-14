@@ -387,7 +387,18 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  const auto& m = b.mixed;
+  if (m.samples && at.step == m.sample_step)
+    mixed::sample(qkv_full.data, block.k_norm, m.begin, m.blocks, m.sample_width, m.sample_scale,
+                  m.samples + at.block * m.sample_elems, stream);
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
+  if (m.offsets) {
+    perf::Range nvtx_attn("mixed_attention");
+    const auto* key = m.affine ? m.affine + std::size_t(at.block) * 8 * k_inner : nullptr;
+    const mixed::Views view{at.layout->rows, m.begin, m.blocks, m.fine_rows, m.offsets, m.fine_rope, m.coarse_rope, key};
+    mixed::attend(view, qkv_full.data, block.q_norm, block.k_norm, b.attn, attn_ws.data, attn_ws.bytes, stream);
+    return;
+  }
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
@@ -406,7 +417,8 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   const float sigma_v = std::max(sigma, 1e-6f);
   const float carry =
       request.audio_scale == 1.f ? 1.f : shift_sigma(sigma_v, request.shift_video, request.shift_audio) / sigma_v;
-  embed::patchify(x_in, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
+  const auto shape = request.storage();
+  embed::patchify(x_in, shape.t, shape.h, shape.w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
   int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0;
@@ -567,7 +579,8 @@ void capture_head_outputs(const Weights& w, const Buffers& b, const Request& req
     const float* vel_mask = (!request.diff_diffusion && b.latents.mask != nullptr && !request.mask_video.empty())
                                 ? b.latents.mask
                                 : nullptr;
-    embed::denoise(b.head_rows, request.video_t, request.video_h, request.video_w, x_in, sigma, denoised, stream, vel_mask);
+    const auto shape = request.storage();
+    embed::denoise(b.head_rows, shape.t, shape.h, shape.w, x_in, sigma, denoised, stream, vel_mask);
   }
   if (request.audio_t <= 0) return;
 

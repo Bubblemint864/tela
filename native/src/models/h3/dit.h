@@ -7,6 +7,8 @@
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
+#include "models/h3/mixed.h"
+#include "models/h3/kernels/mixed.h"
 #include "models/h3/layout.h"
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
@@ -77,6 +79,16 @@ struct Request {
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
 
+  mixed::State mixed;
+  mixed::Capture capture;
+  bool mixed_experiment = false;
+  bool save_switch = false;
+
+  struct Shape { int t, h, w; };
+  Shape storage() const noexcept {
+    return mixed.active() ? Shape{mixed.grid.rows(), patch, patch} : Shape{video_t, video_h, video_w};
+  }
+
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
   }
@@ -89,6 +101,7 @@ struct Result {
   std::vector<float> video, audio;
   double refiner_ms = 0;
   std::vector<double> step_ms;
+  std::vector<float> switch_video;
   std::vector<std::uint8_t> dwd_frames;
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
 };
@@ -164,7 +177,17 @@ struct Latents {
   std::size_t video_floats = 0, floats = 0;
 };
 
+struct MixedBuffers {
+  int* offsets = nullptr;
+  __nv_bfloat16 *fine_rope = nullptr, *coarse_rope = nullptr, *samples = nullptr;
+  float* affine = nullptr;
+  int blocks = 0, fine_rows = 0, begin = 0;
+  int sample_step = -1, sample_scale = 1, sample_width = 0;
+  std::size_t sample_elems = 0;
+};
+
 struct Buffers {
+  MixedBuffers mixed;
   Latents latents;
   __nv_bfloat16* text_states = nullptr;
   float *cond_video = nullptr, *cond_audio = nullptr;

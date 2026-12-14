@@ -400,6 +400,18 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const std::string low = ascii_lower(value);
     if (low == "off" || low == "none") options.latent_upscaler = {};
     else options.latent_upscaler = parse_latent_upscaler_spec(key, value);
+  } else if (key == "mixed-mask") {
+    set_opt_path(options.mixed.mask, key, value);
+  } else if (key == "mixed-attention") {
+    if (value != "packed" && value != "dual") fail(key, value, "expected packed or dual");
+    options.mixed.packed = value == "packed";
+  } else if (key == "mixed-switch") {
+    if (value != "reuse" && value != "predict") fail(key, value, "expected reuse or predict");
+    options.mixed.reuse_switch = value == "reuse";
+  } else if (key == "mixed-key") {
+    set_opt_path(options.mixed.key, key, value);
+  } else if (key == "mixed-capture") {
+    set_opt_path(options.mixed.capture, key, value);
   } else if (key == "stop-after-step") {
     options.stop_after_step = parse_nonneg_int(key, value);
   } else if (key == "resume-step") {
@@ -632,6 +644,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
+      {"mixed-mask", K::text, H::deny},
+      {"mixed-attention", K::text, H::deny},
+      {"mixed-switch", K::text, H::deny},
+      {"mixed-key", K::text, H::deny},
+      {"mixed-capture", K::text, H::deny},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"resume-step", K::integer, H::allow},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
