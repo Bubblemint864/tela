@@ -34,6 +34,8 @@ struct ProgressRelay {
   tae::Decoder* tae = nullptr;
   engine::PreviewFramesView* tae_view = nullptr;
   float tae_fps = 0.f;
+  bool tae_allow_graph = true;
+  std::size_t tae_vram_budget = 0;
   tela_progress_event base{};
   void emit(tela_stage stage, double stage_ms = 0.0) {
     if (!fn) return;

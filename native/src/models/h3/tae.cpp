@@ -211,68 +211,90 @@ std::size_t max_batched_ping_elems(int h_lat, int w_lat, int batch_t, int s1_str
   return std::max({s0, s1, s2});
 }
 
-int pick_tail_b(int h_lat, int w_lat, int max_keep) noexcept {
-  if (max_keep <= 1) return 1;
+int pick_tail_b(int h_lat, int w_lat, int max_keep, std::size_t budget_bytes, int max_tail_b) noexcept {
+  const int cap = max_tail_b > 0 ? std::min(max_keep, max_tail_b) : max_keep;
+  if (cap <= 1) return 1;
   const std::size_t out_h = std::size_t(h_lat) * 8, out_w = std::size_t(w_lat) * 8;
   const std::size_t per_frame =
       round_up((out_h + 2) * (out_w + 2) * 64 * sizeof(__half), 256) + round_up(out_h * out_w * 64 * sizeof(__half), 256);
-  const int fit = per_frame > 0 ? int(k_tail_subbatch_budget_bytes / per_frame) : 1;
-  return std::clamp(fit, 1, max_keep);
+  const std::size_t tail_budget = std::min(k_tail_subbatch_budget_bytes, budget_bytes);
+  const int fit = per_frame > 0 ? int(tail_budget / per_frame) : 1;
+  return std::clamp(fit, 1, cap);
 }
 
-std::size_t compute_scratch_bytes(int h_lat, int w_lat, int batch_t, int s1_stride, int s2_stride, int tail_b,
-                                  bool need_carry) noexcept {
+std::size_t measure_scratch_bytes(int h_lat, int w_lat, int batch_t, int s1_stride, int s2_stride, int tail_b,
+                                  bool need_carry, bool need_host_slice) noexcept {
   if (h_lat <= 0 || w_lat <= 0 || batch_t <= 0) return 0;
-  std::size_t carry_bytes = 0;
-  std::size_t max_stage_work = 0;
-  for (int s = 0; s < k_stages; ++s) {
-    const std::size_t sh = std::size_t(h_lat) << s;
-    const std::size_t sw = std::size_t(w_lat) << s;
-    const std::size_t c = std::size_t(k_stage_c[s]);
-    const std::size_t bt = std::size_t(batch_t) * (s == 2 ? s1_stride : 1);
-    const std::size_t single_frame_b = round_up(sh * sw * c * sizeof(__half), 256);
-    if (need_carry) carry_bytes += single_frame_b * k_blocks_per_stage;
-
-    const std::size_t pad2c = round_up(bt * (sh + 2) * (sw + 2) * (c * 2) * sizeof(__half), 256);
-    const std::size_t ts = (s == 1) ? std::size_t(s1_stride) : 1u;
-    const std::size_t tg_b = round_up(bt * sh * sw * (c * ts) * sizeof(__half), 256);
-    const std::size_t up_pad =
-        (s + 1 < k_stages) ? round_up((bt * ts) * (sh * 2 + 2) * (sw * 2 + 2) * c * sizeof(__half), 256) : 0;
-    const std::size_t work = std::max(pad2c, tg_b + up_pad);
-    if (work > max_stage_work) max_stage_work = work;
+  Bump arena = Bump::measure();
+  if (need_carry) {
+    for (int s = 0; s < k_stages; ++s) {
+      const std::size_t elems = std::size_t(h_lat << s) * (w_lat << s) * k_stage_c[s];
+      for (int b = 0; b < k_blocks_per_stage; ++b) arena.alloc<__half>(elems);
+    }
   }
+  const std::size_t ping_elems = max_batched_ping_elems(h_lat, w_lat, batch_t, s1_stride);
+  arena.alloc<__half>(ping_elems);
+  arena.alloc<__half>(ping_elems);
+  const std::size_t frame_rgb_bytes = std::size_t(h_lat) * 16 * std::size_t(w_lat) * 16 * 3;
+  const std::size_t slot_rgb_bytes = std::size_t(std::max(1, tail_b)) * frame_rgb_bytes;
+  arena.alloc<std::uint8_t>(slot_rgb_bytes);
+  arena.alloc<std::uint8_t>(slot_rgb_bytes);
+  if (need_host_slice) arena.alloc<float>(std::size_t(k_latent_c) * batch_t * h_lat * w_lat);
 
-  const std::size_t ping_bytes = round_up(max_batched_ping_elems(h_lat, w_lat, batch_t, s1_stride) * sizeof(__half), 256);
-  const std::size_t s2_h = std::size_t(h_lat) * 4, s2_w = std::size_t(w_lat) * 4;
-  const std::size_t out_h = std::size_t(h_lat) * 8, out_w = std::size_t(w_lat) * 8;
-  const std::size_t bt2 = std::size_t(batch_t) * s1_stride;
-  const std::size_t tb = std::size_t(std::max(1, tail_b));
-  const std::size_t tail_tg = round_up(bt2 * s2_h * s2_w * (64 * std::size_t(s2_stride)) * sizeof(__half), 256);
-  const std::size_t tail_up_pad = round_up(tb * (out_h + 2) * (out_w + 2) * 64 * sizeof(__half), 256);
-  const std::size_t tail_down = round_up(tb * out_h * out_w * 64 * sizeof(__half), 256);
-  const std::size_t tail_work = tail_tg + tail_up_pad + tail_down;
-
-  const std::size_t stem_pad = round_up(std::size_t(batch_t) * (h_lat + 2) * (w_lat + 2) * k_latent_c * sizeof(__half), 256);
-  const std::size_t rgb_slot_bytes = round_up(tb * h_lat * 16 * w_lat * 16 * 3, 256);
-  const std::size_t latent_copy = round_up(std::size_t(k_latent_c) * batch_t * h_lat * w_lat * sizeof(float), 256);
-  return carry_bytes + ping_bytes * 2 + std::max({max_stage_work, stem_pad, tail_work}) + rgb_slot_bytes * 2 +
-         latent_copy + 4096;
+  std::size_t peak = arena.bytes();
+  {
+    Bump stem_bump = arena;
+    stem_bump.alloc<__half>(std::size_t(batch_t) * (h_lat + 2) * (w_lat + 2) * k_latent_c);
+    peak = std::max(peak, stem_bump.bytes());
+  }
+  int cur_bt = batch_t;
+  for (int s = 0; s < k_stages; ++s) {
+    const int sh = h_lat << s, sw = w_lat << s, c = k_stage_c[s];
+    {
+      Bump block_bump = arena;
+      block_bump.alloc<__half>(std::size_t(cur_bt) * (sh + 2) * (sw + 2) * (c * 2));
+      peak = std::max(peak, block_bump.bytes());
+    }
+    if (s + 1 < k_stages) {
+      Bump trans_bump = arena;
+      const int ts = (s == 1) ? s1_stride : 1;
+      trans_bump.alloc<__half>(std::size_t(cur_bt) * sh * sw * (c * ts));
+      trans_bump.alloc<__half>(std::size_t(cur_bt * ts) * (sh * 2 + 2) * (sw * 2 + 2) * c);
+      peak = std::max(peak, trans_bump.bytes());
+      cur_bt *= ts;
+    }
+  }
+  {
+    Bump tail_bump = arena;
+    const int s2 = k_stages - 1;
+    const int s2h = h_lat << s2, s2w = w_lat << s2, s2c = k_stage_c[s2];
+    const int oh = s2h * 2, ow = s2w * 2, oc = k_stage_out_c[s2];
+    const int tb = std::max(1, tail_b);
+    tail_bump.alloc<__half>(std::size_t(cur_bt) * s2h * s2w * (s2c * s2_stride));
+    tail_bump.alloc<__half>(std::size_t(tb) * (oh + 2) * (ow + 2) * s2c);
+    tail_bump.alloc<__half>(std::size_t(tb) * oh * ow * oc);
+    peak = std::max(peak, tail_bump.bytes());
+  }
+  return round_up(peak, 256);
 }
 
-int pick_batch_t(int h_lat, int w_lat, const TemporalPlan& plan) noexcept {
+int pick_batch_t(int h_lat, int w_lat, const TemporalPlan& plan, std::size_t scratch_budget, bool need_host_slice,
+                 int max_batch_t, int max_tail_b) noexcept {
   const int total_t = plan.total_in_t;
-  if (total_t <= 1) return 1;
+  const int cap_t = max_batch_t > 0 ? std::min(total_t, max_batch_t) : total_t;
+  if (cap_t <= 1) return 1;
   const int total_keep = int(plan.kept_raw.size());
-  const int full_tb = pick_tail_b(h_lat, w_lat, total_keep);
-  if (compute_scratch_bytes(h_lat, w_lat, total_t, plan.s1_stride, plan.s2_stride, full_tb, false) <=
-      k_batch_scratch_budget_bytes)
-    return total_t;
-  int b = total_t;
+  const bool full_carry = cap_t < total_t;
+  const int full_tb = pick_tail_b(h_lat, w_lat, total_keep, scratch_budget, max_tail_b);
+  if (measure_scratch_bytes(h_lat, w_lat, cap_t, plan.s1_stride, plan.s2_stride, full_tb, full_carry,
+                            need_host_slice) <= scratch_budget)
+    return cap_t;
+  int b = cap_t;
   while (b > 1) {
     const int chunk_keep = std::min(total_keep, b * plan.t_upscale);
-    const int tb = pick_tail_b(h_lat, w_lat, chunk_keep);
-    if (compute_scratch_bytes(h_lat, w_lat, b, plan.s1_stride, plan.s2_stride, tb, true) <=
-        k_batch_scratch_budget_bytes)
+    const int tb = pick_tail_b(h_lat, w_lat, chunk_keep, scratch_budget, max_tail_b);
+    if (measure_scratch_bytes(h_lat, w_lat, b, plan.s1_stride, plan.s2_stride, tb, b < total_t, need_host_slice) <=
+        scratch_budget)
       break;
     b = (b + 1) / 2;
   }
@@ -290,6 +312,7 @@ struct Decoder::Impl {
   Arena scratch_arena;
   Arena idx_arena;
   std::vector<int> cached_local_indices;
+  std::vector<int> cached_chunk_keep_counts;
   std::uint64_t idx_gen = 0;
   std::unique_ptr<Pinned> pinned_rgb;
   std::size_t pinned_rgb_bytes = 0;
@@ -324,6 +347,7 @@ struct Decoder::Impl {
     stage_arena.resize(round_up(max_raw_w, 256) + round_up(max_raw_b, 256) + 256);
     Arena dst_arena;
     dst_arena.resize(w_bytes);
+    gpu::StreamSyncGuard upload_sync(stream);
     Bump dst = Bump::over(dst_arena.at(0), dst_arena.capacity());
 
     auto upload = [&](const HostConv& hc) -> conv::Weight {
@@ -357,7 +381,8 @@ struct Decoder::Impl {
     }
     head = upload(host_weights.head);
     gpu::sync_setup(stream);
-    copy_stream = gpu::Stream::create(true);
+    upload_sync.dismiss();
+    copy_stream = gpu::Stream::create(true, /*drain_on_destroy=*/true);
     compute_done = {gpu::Event::create(), gpu::Event::create()};
     copy_done = {gpu::Event::create(), gpu::Event::create()};
     graph_cache.clear();
@@ -371,15 +396,17 @@ struct Decoder::Impl {
     scratch_arena.resize(need);
   }
 
-  const int* ensure_indices(const std::vector<int>& local_indices, cudaStream_t stream) {
+  const int* ensure_indices(const std::vector<int>& local_indices, const std::vector<int>& chunk_keep_counts,
+                            cudaStream_t stream) {
     const std::size_t bytes = round_up(std::max<std::size_t>(1, local_indices.size()) * sizeof(int), 256);
     const bool resized = idx_arena.capacity() < bytes;
     if (resized) {
       graph_cache.clear();
       idx_arena.resize(bytes);
     }
-    if (resized || cached_local_indices != local_indices) {
+    if (resized || cached_local_indices != local_indices || cached_chunk_keep_counts != chunk_keep_counts) {
       cached_local_indices = local_indices;
+      cached_chunk_keep_counts = chunk_keep_counts;
       ++idx_gen;
       if (!local_indices.empty()) {
         CUDA_CHECK(cudaMemcpyAsync(idx_arena.at(0), local_indices.data(), local_indices.size() * sizeof(int),
@@ -561,9 +588,15 @@ struct Decoder::Impl {
   }
 
   const std::uint8_t* run_plan(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat,
-                               const TemporalPlan& plan, std::uint8_t* external_dst, cudaStream_t stream) {
-    ensure_weights(stream);
-    const int chunk_b = pick_batch_t(h_lat, w_lat, plan);
+                               const TemporalPlan& plan, const DecodeOptions& opts, cudaStream_t stream) {
+    const std::size_t w_bytes = total_weight_bytes(host_weights);
+    const std::size_t scratch_budget =
+        opts.max_vram_bytes > 0
+            ? std::min(k_batch_scratch_budget_bytes,
+                       opts.max_vram_bytes > w_bytes ? (opts.max_vram_bytes - w_bytes) : std::size_t(0))
+            : k_batch_scratch_budget_bytes;
+    const bool need_host_slice = !is_device;
+    const int chunk_b = pick_batch_t(h_lat, w_lat, plan, scratch_budget, need_host_slice, opts.max_batch_t, opts.max_tail_b);
 
     std::vector<int> local_indices;
     local_indices.reserve(plan.kept_raw.size());
@@ -586,26 +619,33 @@ struct Decoder::Impl {
       max_chunk_keep = std::max(max_chunk_keep, cnt);
     }
 
-    const int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep);
-    const std::size_t need =
-        compute_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b, chunk_b < plan.total_in_t);
+    const int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep, scratch_budget, opts.max_tail_b);
+    const std::size_t need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
+                                                   chunk_b < plan.total_in_t, need_host_slice);
+    if (opts.max_vram_bytes > 0 && w_bytes + need > opts.max_vram_bytes) {
+      throw std::runtime_error("tae: required VRAM exceeds budget");
+    }
+
+    ensure_weights(stream);
     ensure_scratch(need);
-    const int* d_idx = ensure_indices(local_indices, stream);
+    gpu::StreamSyncGuard stream_sync(stream);
+    gpu::StreamSyncGuard copy_sync(copy_stream.get());
+    const int* d_idx = ensure_indices(local_indices, chunk_keep_counts, stream);
 
     const std::size_t rgb_bytes = std::size_t(plan.kept_raw.size()) * h_lat * 16 * w_lat * 16 * 3;
     std::uint8_t* pinned = try_pinned_rgb(rgb_bytes);
     std::uint8_t* host_dst = pinned;
     if (!host_dst) {
-      if (external_dst) {
-        host_dst = external_dst;
-      } else {
-        fallback_rgb.resize(rgb_bytes);
-        host_dst = fallback_rgb.data();
-      }
+      fallback_rgb.resize(rgb_bytes);
+      host_dst = fallback_rgb.data();
     }
 
     const bool async_d2h = pinned != nullptr && stream != nullptr && copy_stream.get() != nullptr;
-    if (is_device && stream != nullptr && pinned != nullptr) {
+    auto run_body = [&] {
+      launch_body(denoised, is_device, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
+                  async_d2h, stream);
+    };
+    if (opts.allow_cuda_graph && is_device && stream != nullptr && pinned != nullptr) {
       const GraphKey key{
           .device = device,
           .video_t = video_t,
@@ -625,43 +665,16 @@ struct Decoder::Impl {
           .host_dst_ptr = reinterpret_cast<std::uintptr_t>(host_dst),
           .stream_ptr = reinterpret_cast<std::uintptr_t>(stream),
       };
-      if (auto* entry = graph_cache.find(key)) {
-        CUDA_CHECK(cudaGraphLaunch(entry->exec, stream));
-      } else if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-        model::detail::CaptureGuard cap(stream);
-        launch_body(denoised, true, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
-                    async_d2h, stream);
-        model::detail::GraphHandle graph;
-        const cudaError_t end_err = cudaStreamEndCapture(stream, &graph.graph);
-        cap.disarm();
-        if (end_err == cudaSuccess && graph.graph) {
-          model::detail::GraphExecHandle exec;
-          if (cudaGraphInstantiate(&exec.exec, graph.graph, nullptr, nullptr, 0) == cudaSuccess && exec.exec) {
-            CUDA_CHECK(cudaGraphLaunch(exec.exec, stream));
-            graph_cache.insert(key, exec.release());
-          } else {
-            (void)cudaGetLastError();
-            launch_body(denoised, true, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
-                        async_d2h, stream);
-          }
-        } else {
-          (void)cudaGetLastError();
-          launch_body(denoised, true, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
-                      async_d2h, stream);
-        }
-      } else {
-        (void)cudaGetLastError();
-        launch_body(denoised, true, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
-                    async_d2h, stream);
-      }
+      const auto res = model::capture_or_replay(graph_cache, key, stream, run_body, /*record_cuda_graph=*/false);
+      if (res.status == model::GraphReplay::fallback) run_body();
     } else {
-      launch_body(denoised, is_device, video_t, h_lat, w_lat, plan, chunk_b, tail_b, d_idx, chunk_keep_counts, host_dst,
-                  async_d2h, stream);
+      run_body();
     }
 
     gpu::sync_download(stream);
-    if (external_dst && host_dst != external_dst) std::memcpy(external_dst, host_dst, rgb_bytes);
-    return external_dst ? external_dst : host_dst;
+    stream_sync.dismiss();
+    copy_sync.dismiss();
+    return host_dst;
   }
 };
 
@@ -692,20 +705,17 @@ std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, 
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
-std::size_t Decoder::scratch_bytes(int h_lat, int w_lat) const noexcept {
-  return compute_scratch_bytes(h_lat, w_lat, 1, 1, 1, 1, false);
-}
-
 void Decoder::release_gpu() noexcept {
   if (!impl_) return;
-  const gpu::DeviceGuard guard(impl_->device);
+  const gpu::NothrowDeviceGuard guard(impl_->device);
+  impl_->copy_stream.reset();
   impl_->graph_cache.clear();
   impl_->compute_done = {};
   impl_->copy_done = {};
-  impl_->copy_stream = {};
   impl_->scratch_arena.release();
   impl_->idx_arena.release();
   impl_->cached_local_indices.clear();
+  impl_->cached_chunk_keep_counts.clear();
   impl_->weight_arena.release();
   impl_->pinned_rgb.reset();
   impl_->pinned_rgb_bytes = 0;
@@ -713,22 +723,13 @@ void Decoder::release_gpu() noexcept {
   impl_->is_gpu_loaded = false;
 }
 
-void Decoder::decode_frame(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat, int target_t,
-                           std::uint8_t* rgb_out, cudaStream_t stream) {
-  TELA_CHECK(denoised && rgb_out && video_t > 0 && h_lat > 0 && w_lat > 0 && target_t >= 0 && target_t < video_t,
-             "tae::Decoder::decode_frame: invalid arguments");
-  const gpu::DeviceGuard guard(impl_->device);
-  TemporalPlan plan{.s1_stride = 1, .s2_stride = 1, .t_upscale = 1, .total_in_t = target_t + 1, .kept_raw = {target_t}};
-  (void)impl_->run_plan(denoised, is_device, video_t, h_lat, w_lat, plan, rgb_out, stream);
-}
-
 VideoResult Decoder::decode_video(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat,
-                                  float target_fps, cudaStream_t stream) {
+                                  float target_fps, cudaStream_t stream, DecodeOptions opts) {
   TELA_CHECK(denoised && video_t > 0 && h_lat > 0 && w_lat > 0, "tae::Decoder::decode_video: invalid arguments");
   const gpu::DeviceGuard guard(impl_->device);
   const TemporalPlan plan = plan_temporal(video_t, target_fps);
   const int dw = w_lat * 16, dh = h_lat * 16, nf = int(plan.kept_raw.size());
-  const std::uint8_t* rgb = impl_->run_plan(denoised, is_device, video_t, h_lat, w_lat, plan, nullptr, stream);
+  const std::uint8_t* rgb = impl_->run_plan(denoised, is_device, video_t, h_lat, w_lat, plan, opts, stream);
   return {.rgb = rgb, .frame_count = nf, .width = dw, .height = dh, .fps = plan.out_fps};
 }
 

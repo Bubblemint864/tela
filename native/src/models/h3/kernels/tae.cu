@@ -11,7 +11,6 @@ namespace tela::tae::kernels {
 namespace {
 
 constexpr int k_threads = 256;
-constexpr int k_latent_channels = 24;
 
 inline int grid_for(std::size_t n) { return int((n + k_threads - 1) / k_threads); }
 
@@ -28,8 +27,9 @@ __device__ __forceinline__ uint4 relu_uint4(uint4 v) {
   return v;
 }
 
-__global__ void clamp_pad_latent_kernel(const float* __restrict__ denoised, int video_t, int t_begin, int h, int w,
-                                        uint4* __restrict__ dst) {
+__global__ __launch_bounds__(k_threads) void clamp_pad_latent_kernel(const float* __restrict__ denoised, int video_t,
+                                                                     int t_begin, int h, int w,
+                                                                     uint4* __restrict__ dst) {
   const int hp = h + 2, wp = w + 2;
   const int ox = int(blockIdx.x * blockDim.x + threadIdx.x);
   const int oy = int(blockIdx.y * blockDim.y + threadIdx.y);
@@ -46,18 +46,20 @@ __global__ void clamp_pad_latent_kernel(const float* __restrict__ denoised, int 
   const std::size_t hw = std::size_t(h) * w;
   const std::size_t base = std::size_t(t) * hw + std::size_t(iy) * w + ix;
   const std::size_t c_stride = std::size_t(video_t) * hw;
-  __half vals[k_latent_channels];
-#pragma unroll
-  for (int c = 0; c < k_latent_channels; ++c) {
-    const float v = denoised[std::size_t(c) * c_stride + base];
-    vals[c] = __float2half(tanhf(v / 3.f) * 3.f);
-  }
-  const uint4* src = reinterpret_cast<const uint4*>(vals);
-  out[0] = src[0], out[1] = src[1], out[2] = src[2];
+  auto pack_pair = [&](int c0) -> unsigned {
+    const float v0 = denoised[std::size_t(c0) * c_stride + base];
+    const float v1 = denoised[std::size_t(c0 + 1) * c_stride + base];
+    const __half2 h2 = __halves2half2(__float2half(tanhf(v0 / 3.f) * 3.f), __float2half(tanhf(v1 / 3.f) * 3.f));
+    return *reinterpret_cast<const unsigned*>(&h2);
+  };
+  out[0] = make_uint4(pack_pair(0), pack_pair(2), pack_pair(4), pack_pair(6));
+  out[1] = make_uint4(pack_pair(8), pack_pair(10), pack_pair(12), pack_pair(14));
+  out[2] = make_uint4(pack_pair(16), pack_pair(18), pack_pair(20), pack_pair(22));
 }
 
-__global__ void pad_concat_mem_kernel(const uint4* __restrict__ x, const uint4* __restrict__ past_carry, int h, int w,
-                                      int c_vec, int c2_shift, uint4* __restrict__ dst) {
+__global__ __launch_bounds__(k_threads) void pad_concat_mem_kernel(const uint4* __restrict__ x,
+                                                                   const uint4* __restrict__ past_carry, int h, int w,
+                                                                   int c_vec, int c2_shift, uint4* __restrict__ dst) {
   const int hp = h + 2, wp = w + 2, c2_vec = c_vec * 2;
   const unsigned lin = blockIdx.x * k_threads + threadIdx.x;
   if (lin >= unsigned(wp) * unsigned(c2_vec)) return;
@@ -82,8 +84,8 @@ __global__ void pad_concat_mem_kernel(const uint4* __restrict__ x, const uint4* 
 }
 
 template <bool ApplyRelu>
-__global__ void pad_nhwc_kernel(const uint4* __restrict__ x, int h, int w, int c_vec, int c_shift,
-                                uint4* __restrict__ dst) {
+__global__ __launch_bounds__(k_threads) void pad_nhwc_kernel(const uint4* __restrict__ x, int h, int w, int c_vec,
+                                                             int c_shift, uint4* __restrict__ dst) {
   const int hp = h + 2, wp = w + 2;
   const unsigned lin = blockIdx.x * k_threads + threadIdx.x;
   if (lin >= unsigned(wp) * unsigned(c_vec)) return;
@@ -100,14 +102,15 @@ __global__ void pad_nhwc_kernel(const uint4* __restrict__ x, int h, int w, int c
   else dst[idx] = val;
 }
 
-__global__ void relu_inplace_kernel(uint4* __restrict__ x, std::size_t vecs) {
+__global__ __launch_bounds__(k_threads) void relu_inplace_kernel(uint4* __restrict__ x, std::size_t vecs) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= vecs) return;
   x[idx] = relu_uint4(x[idx]);
 }
 
-__global__ void upsample2x_pad_tgrow_kernel(const uint4* __restrict__ x, int h, int w, int c_vec, int c_shift,
-                                            int t_stride, uint4* __restrict__ dst) {
+__global__ __launch_bounds__(k_threads) void upsample2x_pad_tgrow_kernel(const uint4* __restrict__ x, int h, int w,
+                                                                         int c_vec, int c_shift, int t_stride,
+                                                                         uint4* __restrict__ dst) {
   const int hp = h * 2 + 2, wp = w * 2 + 2;
   const unsigned lin = blockIdx.x * k_threads + threadIdx.x;
   if (lin >= unsigned(wp) * unsigned(c_vec)) return;
@@ -126,8 +129,10 @@ __global__ void upsample2x_pad_tgrow_kernel(const uint4* __restrict__ x, int h, 
   dst[idx] = x[((std::size_t(ib) * h + iy) * w + ix) * src_c_vec + sub * c_vec + v];
 }
 
-__global__ void upsample2x_pad_gather_kernel(const uint4* __restrict__ x, const int* __restrict__ raw_indices, int h,
-                                             int w, int c_vec, int c_shift, int t_stride, uint4* __restrict__ dst) {
+__global__ __launch_bounds__(k_threads) void upsample2x_pad_gather_kernel(const uint4* __restrict__ x,
+                                                                          const int* __restrict__ raw_indices, int h,
+                                                                          int w, int c_vec, int c_shift, int t_stride,
+                                                                          uint4* __restrict__ dst) {
   const int hp = h * 2 + 2, wp = w * 2 + 2;
   const unsigned lin = blockIdx.x * k_threads + threadIdx.x;
   if (lin >= unsigned(wp) * unsigned(c_vec)) return;
@@ -152,8 +157,8 @@ __device__ __forceinline__ std::uint8_t clamp_u8(__half h) {
   return static_cast<std::uint8_t>(v * 255.f + 0.5f);
 }
 
-__global__ void pixel_shuffle2x_rgb24_kernel(const uint4* __restrict__ x, int h, int w,
-                                             std::uint8_t* __restrict__ rgb) {
+__global__ __launch_bounds__(k_threads) void pixel_shuffle2x_rgb24_kernel(const uint4* __restrict__ x, int h, int w,
+                                                                          std::uint8_t* __restrict__ rgb) {
   __shared__ alignas(16) std::uint8_t s_row0[k_threads * 6];
   __shared__ alignas(16) std::uint8_t s_row1[k_threads * 6];
   const int bx = int(blockIdx.x) * k_threads;

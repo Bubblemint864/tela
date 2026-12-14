@@ -156,7 +156,8 @@ OracleNet build_synth_taeh3(const fs::path& file) {
   OracleNet net;
   std::uint64_t seed = 101;
 
-  auto make_conv = [&](const std::string& w_name, const std::string& b_name, int k, int c, int r, int s, float sc) {
+  auto make_conv = [&](const std::string& w_name, const std::string& b_name, int k, int c, int r, int s, float sc,
+                       float bias_off = 0.f) {
     OracleConv oc{.k = k, .c = c, .r = r, .s = s};
     oc.w.resize(std::size_t(k) * c * r * s);
     for (std::size_t i = 0; i < oc.w.size(); ++i) oc.w[i] = det_weight(seed, i, sc);
@@ -164,7 +165,7 @@ OracleNet build_synth_taeh3(const fs::path& file) {
     sb.add_f16(w_name, {k, c, r, s}, oc.w);
     if (!b_name.empty()) {
       oc.b.resize(k);
-      for (int i = 0; i < k; ++i) oc.b[i] = det_weight(seed, i, 0.05f);
+      for (int i = 0; i < k; ++i) oc.b[i] = det_weight(seed, i, 0.05f) + bias_off;
       seed += 13;
       sb.add_f16(b_name, {k}, oc.b);
     }
@@ -193,11 +194,7 @@ OracleNet build_synth_taeh3(const fs::path& file) {
     if (st == 2) net.tgrow_2x[s] = OracleConv{.k = c * 2, .c = c, .r = 1, .s = 1, .w = full_tg};
     net.down[s] = make_conv("decoder." + std::to_string(k_down_idx[s]) + ".weight", "", k_stage_out_c[s], c, 3, 3, 0.02f);
   }
-  net.head = make_conv("decoder.22.weight", "decoder.22.bias", 12, 64, 3, 3, 0.08f);
-  for (float& b : net.head.b) b += 0.5f;
-  sb.views.back() = std::make_pair(std::string("decoder.22.bias"), sb.views.back().second);
-  sb.add_f16("decoder.22.bias", {12}, net.head.b);
-  sb.views.erase(sb.views.end() - 2);
+  net.head = make_conv("decoder.22.weight", "decoder.22.bias", 12, 64, 3, 3, 0.08f, 0.5f);
   sb.write(file);
   return net;
 }
@@ -214,7 +211,6 @@ int main() {
 
     auto dec = tela::tae::Decoder::load(ckpt, 0);
     check::require(dec != nullptr, "tae decoder loaded");
-    check::require(dec->scratch_bytes(2, 2) > 0, "positive scratch bytes");
 
     const int vt = 7, h = 2, w = 2;
     std::vector<float> latent(std::size_t(k_latent_c) * vt * h * w);
@@ -259,15 +255,49 @@ int main() {
     const tela::tae::VideoResult host_vid = dec->decode_video(latent.data(), false, vt, h, w, 7.5f, nullptr);
     check::require(host_vid.rgb != nullptr && host_vid.frame_count == 7, "host latent default-stream decode");
 
+    // Exercise multi-chunk temporal carry (need_carry == true) AND double-buffered async D2H overlap (sub_idx >= 2)
+    // across both CUDA Graph capture/replay and --cuda-graph off against the exact FP32 oracle.
+    {
+      const std::vector<std::uint8_t> ref_24 = oracle_decode_video(net, latent, vt, h, w, 2, 2);
+      const tela::tae::DecodeOptions chunked_graph{
+          .allow_cuda_graph = true, .max_vram_bytes = 0, .max_batch_t = 2, .max_tail_b = 1};
+      const tela::tae::VideoResult cg1 = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), chunked_graph);
+      check::require(cg1.rgb != nullptr && cg1.frame_count == 22, "chunked+double-buffered 24fps shape");
+      const std::size_t nbytes = std::size_t(cg1.frame_count) * cg1.width * cg1.height * 3;
+      const std::vector<std::uint8_t> cg1_rgb(cg1.rgb, cg1.rgb + nbytes);
+      int max_diff = 0;
+      for (std::size_t i = 0; i < ref_24.size(); ++i)
+        max_diff = std::max(max_diff, std::abs(int(cg1_rgb[i]) - int(ref_24[i])));
+      check::require(max_diff <= 2, "chunked+double-buffered graph decode matches fp32 oracle within <= 2/255");
+
+      const tela::tae::VideoResult cg2 = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), chunked_graph);
+      check::require(cg2.rgb != nullptr && std::equal(cg1_rgb.begin(), cg1_rgb.end(), cg2.rgb),
+                     "chunked+double-buffered CUDA graph replay is bit-exact");
+
+      const tela::tae::DecodeOptions chunked_nograph{
+          .allow_cuda_graph = false, .max_vram_bytes = 0, .max_batch_t = 2, .max_tail_b = 1};
+      const tela::tae::VideoResult ng = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), chunked_nograph);
+      check::require(ng.rgb != nullptr && std::equal(cg1_rgb.begin(), cg1_rgb.end(), ng.rgb),
+                     "chunked+double-buffered --cuda-graph off matches graph output");
+    }
+
+    // VRAM budget guard: tight budget must reject cleanly without crashing.
+    {
+      const tela::tae::DecodeOptions tight{.allow_cuda_graph = false, .max_vram_bytes = 1024};
+      check::require(!check::error_of([&] {
+                       (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), tight);
+                     }).empty(),
+                     "tight max_vram_bytes budget rejects cleanly");
+    }
+
     dec->release_gpu();
-    std::vector<std::uint8_t> frame_rgb(std::size_t(h) * 16 * std::size_t(w) * 16 * 3);
-    dec->decode_frame(latent.data(), false, vt, h, w, 2, frame_rgb.data(), stream.get());
+    const tela::tae::VideoResult after_rel = dec->decode_video(latent.data(), false, vt, h, w, 7.5f, stream.get());
     const std::vector<std::uint8_t> ref_1x = oracle_decode_video(net, latent, vt, h, w, 1, 1);
-    const std::size_t fbytes = frame_rgb.size();
+    check::require(after_rel.rgb != nullptr && after_rel.frame_count == 7, "decode_video after release_gpu");
     int max_diff = 0;
-    for (std::size_t i = 0; i < fbytes; ++i)
-      max_diff = std::max(max_diff, std::abs(int(frame_rgb[i]) - int(ref_1x[2 * fbytes + i])));
-    check::require(max_diff <= 2, "decode_frame after release_gpu matches oracle");
+    for (std::size_t i = 0; i < ref_1x.size(); ++i)
+      max_diff = std::max(max_diff, std::abs(int(after_rel.rgb[i]) - int(ref_1x[i])));
+    check::require(max_diff <= 2, "decode_video after release_gpu matches oracle");
 
     fs::remove_all(dir);
   });

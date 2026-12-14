@@ -400,19 +400,37 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "audio-vae") {
     set_path(options.audio_vae, key, value);
   } else if (key == "preview-tae") {
-    const std::string low = ascii_lower(value);
-    if (low == "off" || low == "none" || low == "0" || low == "false") options.preview_tae.clear();
-    else if (low.empty() || low == "auto") options.preview_tae = "auto";
-    else set_path(options.preview_tae, key, value);
-    options.has_explicit_preview_tae = true;
-  } else if (key == "preview-fps") {
-    const std::string low = ascii_lower(value);
-    if (low.empty() || low == "auto" || low == "full") {
+    std::string_view spec = value;
+    float parsed_fps = 0.f;
+    if (const std::size_t colon = spec.rfind(':'); colon != std::string_view::npos && colon > 1) {
+      const std::string_view tail = spec.substr(colon + 1);
+      const std::string tail_low = ascii_lower(tail);
+      if (tail_low.starts_with("fps=")) {
+        const std::string_view fps_val = tail.substr(4);
+        const std::string fps_low = ascii_lower(fps_val);
+        if (fps_low.empty() || fps_low == "auto" || fps_low == "full") {
+          parsed_fps = 0.f;
+        } else {
+          const float fps = positive<float>(key, value, fps_val);
+          if (fps > 24.f) fail(key, value, "preview-tae :fps must be in (0, 24]");
+          parsed_fps = fps;
+        }
+        spec = spec.substr(0, colon);
+      }
+    }
+    const std::string low = ascii_lower(spec);
+    if (low == "off" || low == "none" || low == "0" || low == "false") {
+      options.preview_tae.clear();
       options.preview_fps = 0.f;
+      options.has_explicit_preview_tae = true;
+    } else if (low.empty() || low == "auto") {
+      options.preview_tae = "auto";
+      options.preview_fps = parsed_fps;
+      options.has_explicit_preview_tae = false;
     } else {
-      const float fps = positive<float>(key, value, value);
-      if (fps > 24.f) fail(key, value, "preview-fps must be in (0, 24]");
-      options.preview_fps = fps;
+      set_path(options.preview_tae, key, spec);
+      options.preview_fps = parsed_fps;
+      options.has_explicit_preview_tae = true;
     }
   } else if (key == "refmod") {
     apply_refmod(options, value, state);
@@ -661,7 +679,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"preview-tae", K::model_asset, H::deny, R::none, "vae_approx"},
-      {"preview-fps", K::number, H::allow},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
@@ -922,9 +939,14 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   if (opts.preview_tae == "auto") {
     opts.preview_tae = find_default_preview_tae(roots);
   } else if (!opts.preview_tae.empty()) {
-    const fs::path approx = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", false, emit_log);
-    if (fs::exists(approx)) opts.preview_tae = approx;
-    else opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae", roots, "preview_tae", true, emit_log);
+    if (!parse::is_bare_filename(opts.preview_tae)) {
+      opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", true, emit_log);
+    } else {
+      const fs::path approx = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", false, emit_log);
+      std::error_code ec;
+      if (fs::exists(approx, ec) && !ec) opts.preview_tae = approx;
+      else opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae", roots, "preview_tae", true, emit_log);
+    }
   }
 }
 

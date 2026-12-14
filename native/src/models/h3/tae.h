@@ -17,6 +17,13 @@ struct VideoResult {
   float fps = 0.f;
 };
 
+struct DecodeOptions {
+  bool allow_cuda_graph = true;
+  std::size_t max_vram_bytes = 0;
+  int max_batch_t = 0;
+  int max_tail_b = 0;
+};
+
 class Decoder {
  public:
   static bool is_taeh3_file(const std::filesystem::path& path);
@@ -26,14 +33,10 @@ class Decoder {
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
 
-  std::size_t scratch_bytes(int h_lat, int w_lat) const noexcept;
   void release_gpu() noexcept;
 
-  void decode_frame(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat, int target_t,
-                    std::uint8_t* rgb_out, cudaStream_t stream);
-
   VideoResult decode_video(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat, float target_fps,
-                           cudaStream_t stream);
+                           cudaStream_t stream, DecodeOptions opts = {});
 
  private:
   struct Impl;
