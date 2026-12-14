@@ -63,6 +63,31 @@ python3 tools/h3_mixed_regions.py --masks masks.npz --keys masks face hair \
 
 Use the base render size and the source mask frame rate. The default `--fit guide` maps the full image. Use `--fit cover` only for center-cropped inputs. Inspect the JSON report for empty frames and spans. Empty spans stay coarse. For B, add `--mixed-mask shanghai.safetensors --mixed-attention packed --mixed-switch reuse` to the same command as A. Record guide creation for both arms and add mask conversion once for B when comparing from raw input.
 
+To keep the same fine-token budget but spend it near a particular track, add `--focus face` to the mask command and use a new output file. Each latent span keeps the union's cell count. The tool retains every face cell, then fills the nearest cells in Euclidean distance, breaking ties in raster order. Fine cells may move outside the original person. Without a face detection in a span the tool keeps the original union. The JSON report lists those spans. Any selected track can serve as the focus.
+
+## Check the face throughout the clip
+
+Use synchronized original files at 24 fps and a full-grid reference from the same commit, GPU and settings. The review tool uses only the reference to locate features. It needs NumPy, OpenCV with FFmpeg and either MediaPipe 0.10.21 or cached FaceMesh coordinates. Use `--crop X Y W H` to isolate one subject or `--mesh reference.npy` for precomputed pixel coordinates relative to the crop, shaped `[frames,468,2]`. A pair of NaNs denotes a missing point.
+
+```bash
+python3 tools/h3_mixed_review.py ordinary.mp4 packed.mp4 --out features.tsv
+```
+
+Inspect the highest-ranked frames at native scale and play the full clip. The tool compares each eye and the mouth after a small translation search. It reports isolated edge changes and longer runs separately. Missing landmarks and shifts at the search limit require inspection. The `dark_frame_pp` column gives the center frame of the strongest three-frame increase in dark area common to both eyes, in percentage points. Even a `no_trigger` row can contain a visibly changed blink.
+
+### Same-budget comparison on an RTX 4090
+
+Both clips used 56 frames, 4+2 Pika steps, INT8 DiT and text, a 2× latent upscale, forced audio, Spark and the same guide per pair. In the last two steps all three variants retained every tight face cell. The two wider variants spent exactly the same number of fine cells per span. The table shows mean luma SSIM inside the largest tracked guide face, excluding a five-pixel border, relative to the matching full grid. Larger values mean a closer match.
+
+| Clip | Tight face | Spare cells far away | Spare cells near the face | Fine cells in either wider mask |
+|---|---:|---:|---:|---:|
+| Courtyard | 0.605 | 0.767 | 0.899 | 2,763 of 15,606 |
+| Shanghai | 0.699 | 0.842 | 0.947 | 3,815 of 16,031 |
+
+Moving spare cells close to the face helped on both clips. Shanghai still lost a partial blink at frames 15–19. The edge check raised zero flags, but the dark-area check found a 4.6 percentage point increase centered on frame 16. Keep this variant experimental.
+
+In a separate Courtyard diagnostic, swapping just the 208 tight face cells between the final latent tensors transferred the doubled eyes and mouth onto the original background. The reverse swap restored those features but left hand and hairline defects at the boundary. The same decoder reproduced the original and tight-mask face crops byte for byte over all 56 frames. The damaged face was already present in the selected predictions before decoding. A decoder-only fix would miss it.
+
 ## Fit a separate H3 K/V key
 
 Use the canonical Ref2VA settings for Crush, Night car and Whisper. Add `--mixed-capture DIR` to a 4+2 upscaler run without any mixed mask, using a fresh directory per scene. Each capture records 128 groups in every layer at the switch and writes 875 MiB in BF16. The keys have already passed RMS normalization and have no rotary phase yet. Values are raw.
@@ -76,6 +101,6 @@ The exported key contains four per-layer, per-channel affine maps in FP32. It is
 
 ## Verification
 
-Run the native `h3_mixed_masks` CPU test and `h3_mixed` CUDA test, plus `python3 scripts/test_fit_h3_mixed.py`, `python3 scripts/test_h3_mixed_face.py` and `python3 scripts/test_h3_mixed_regions.py`. The CUDA test compares small edge cases against an independent double-precision attention reference. The CPU test exercises reordered context, both layouts, noise coupling, malformed masks and keys, and unchanged state on failure.
+Run the native `h3_mixed_masks` CPU test and `h3_mixed` CUDA test, plus `python3 -B -m unittest discover -s scripts -p 'test_*h3_mixed*.py'`. The CUDA test compares small edge cases against an independent double-precision attention reference. The CPU test exercises reordered context, both layouts, noise coupling, malformed masks and keys, and unchanged state on failure.
 
 For the temporal packing test, point `tools/h3_mixed_masks.py` at a DAVIS 2017 TrainVal archive and the pinned upstream checkout as shown in its docstring. This checks integer indexing against Wan on real object masks. It does not generate videos or measure visual quality.

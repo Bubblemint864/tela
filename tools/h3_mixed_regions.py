@@ -2,7 +2,9 @@
 r"""Convert aligned cv-tools motion_guide or SAM 3.1 masks into an H3 mixed-resolution mask.
 
 Use the coarse render size. Pass the guide frame rate if it differs from 24 fps.
-An output cell is fine if any selected pixel overlaps it during that latent span.
+By default, any selected pixel makes its entire cell fine during that latent span.
+With --focus, assign the same number of fine cells nearest to one of the selected
+tracks in each span. If that track is missing, keep the original union.
 Empty spans stay coarse. Input frames beyond --frames are ignored.
 The JSON report lists zero-based empty frames and spans after cropping and union.
 
@@ -57,13 +59,29 @@ def source_indices(count, fps, frames):
     raise ValueError("source mask is shorter than the render after frame rate conversion")
 
 
-def convert(path, keys, width, height, frames, fit, source_fps=24):
+def concentrate(union, focus):
+    """Keep the per-span budget. Equal distances favor the first cell in raster order."""
+    for selected, target in zip(union, focus, strict=True):
+        count = int(selected.sum())
+        if not target.any() or count == target.sum() or count == selected.size:
+            continue
+        distance = cv2.distanceTransform(1 - target, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        # Grid distances squared are integers. OpenCV can return 7 and 7.0000005 for a tie.
+        squared = np.rint(distance.ravel().astype(np.float64) ** 2)
+        nearest = np.argsort(squared, kind="stable")[:count]
+        selected.fill(0)
+        selected.flat[nearest] = 1
+
+
+def convert(path, keys, width, height, frames, fit, source_fps=24, focus=None):
     if frames != 1 and (frames < 5 or (frames - 5) % 17):
         raise ValueError("use the rendered H3 frame count, 1 or 5 + 17k")
     if min(width, height) < 1 or width % 32 or height % 32 or max(width, height) > np.iinfo(np.int32).max // 2:
         raise ValueError("coarse size must be positive multiples of 32 with 2x dimensions fitting int32")
     if not keys or len(set(keys)) != len(keys) or fit not in ("guide", "cover"):
         raise ValueError("choose distinct mask keys and guide or cover geometry")
+    if focus is not None and focus not in keys:
+        raise ValueError("--focus must name one of the selected --keys")
     rows, cols = height // 32, width // 32
     source_shape = None
     with np.load(path, allow_pickle=False) as archive:
@@ -86,6 +104,7 @@ def convert(path, keys, width, height, frames, fit, source_fps=24):
                 left, right = intervals(w - 2 * x, cols)
                 top, bottom = (a[:, None] for a in intervals(h - 2 * y, rows))
                 result = np.zeros((len(groups), rows, cols), dtype=np.uint8)
+                target = np.zeros_like(result) if focus is not None else None
                 present = np.zeros(frames, dtype=bool)
             elif track.shape != source_shape:
                 raise ValueError(f"{key} has shape {track.shape}, expected {source_shape}")
@@ -99,7 +118,10 @@ def convert(path, keys, width, height, frames, fit, source_fps=24):
                 pixels = cropped[start:end].any(axis=0)
                 # Integer interval bounds retain a single pixel even at a fractional cell boundary.
                 area = cv2.integral(pixels.astype(np.uint8), sdepth=cv2.CV_64F)
-                result[step] |= area[bottom, right] + area[top, left] > area[bottom, left] + area[top, right]
+                cells = area[bottom, right] + area[top, left] > area[bottom, left] + area[top, right]
+                result[step] |= cells
+                if key == focus:
+                    target[step] = cells
             del cropped, aligned, track
     selected = int(result.sum())
     report = dict(keys=keys, source_shape=source_shape, frames=frames, fit=fit, crop_xywh=[x, y, w - 2 * x, h - 2 * y],
@@ -108,6 +130,10 @@ def convert(path, keys, width, height, frames, fit, source_fps=24):
                   mixed_target_rows=result.size + 3 * selected, full_target_rows=4 * result.size)
     if source_fps != 24:
         report.update(source_fps=source_fps, source_indices=indices.tolist())
+    if target is not None:
+        concentrate(result, target)
+        report.update(focus=focus, focus_cells=int(target.sum()),
+                      focus_empty_spans=np.flatnonzero(~target.any(axis=(1, 2))).tolist())
     return result, report
 
 
@@ -115,6 +141,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--masks", type=Path, required=True, help="cv-tools masks.npz")
     parser.add_argument("--keys", nargs="+", default=["masks"], help="array names to union (default: masks)")
+    parser.add_argument("--focus", help="spend the same number of fine cells nearest this selected track")
     parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"), required=True)
     parser.add_argument("--frames", type=int, required=True)
     parser.add_argument("--source-fps", type=float, default=24, help="input mask frame rate, sampled at 24 fps")
@@ -123,7 +150,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        mask, report = convert(args.masks, args.keys, *args.size, args.frames, args.fit, args.source_fps)
+        mask, report = convert(args.masks, args.keys, *args.size, args.frames, args.fit, args.source_fps, args.focus)
         payload = save({"mask": mask})
         with args.out.open("xb") as file:
             file.write(payload)

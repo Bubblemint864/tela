@@ -56,6 +56,47 @@ class RegionMaskTest(unittest.TestCase):
         self.assertNotEqual(self.write().returncode, 0)
         self.assertEqual(before, self.dst.read_bytes())
 
+    def test_focus_preserves_each_span_and_falls_back_to_union(self):
+        body = np.zeros((22, 2, 3), dtype=np.uint8)
+        face = np.zeros_like(body)
+        face[[0, 1], 0, 0] = 1
+        face[4, 1, 2] = 1
+        body[[0, 5], 1, 2] = 1
+        body[1, 1, 1] = 1
+        body[17] = 1
+        face[17, 1, 0] = 1
+        np.savez(self.src, masks=body, face=face)
+        args = ["--keys", "masks", "face", "--focus", "face"]
+        proc = self.write(*args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = load_file(str(self.dst))["mask"]
+        union, _ = regions.convert(self.src, ["masks", "face"], 96, 64, 22, "guide")
+        reverse, _ = regions.convert(self.src, ["face", "masks"], 96, 64, 22, "guide", focus="face")
+        np.testing.assert_array_equal(got, reverse)
+        np.testing.assert_array_equal(got.sum(axis=(1, 2)), union.sum(axis=(1, 2)))
+        np.testing.assert_array_equal(got[0], [[1, 1, 0], [0, 0, 0]])
+        np.testing.assert_array_equal(got[1], [[1, 1, 0], [0, 0, 1]])
+        np.testing.assert_array_equal(got[2:], union[2:])
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["focus_cells"], 4)
+        self.assertEqual(report["focus_empty_spans"], [2, 3, 4, 6])
+
+    def test_focus_must_be_selected(self):
+        np.savez(self.src, masks=np.ones((22, 2, 3), dtype=bool))
+        self.assertNotEqual(self.write("--focus", "face").returncode, 0)
+        self.assertFalse(self.dst.exists())
+
+    def test_equal_radius_uses_raster_order(self):
+        face = np.zeros((1, 8, 8), dtype=np.uint8)
+        face[0, 7, 7] = 1
+        selected = np.zeros_like(face)
+        selected.flat[-44:] = 1
+        regions.concentrate(selected, face)
+        y, x = np.indices((8, 8))
+        expected = (7 - y) ** 2 + (7 - x) ** 2 < 49
+        expected[0, 7] = True
+        np.testing.assert_array_equal(selected[0], expected)
+
     def test_lost_track_stays_empty(self):
         np.savez(self.src, masks=np.zeros((22, 1, 1), dtype=bool))
         proc = self.write()
