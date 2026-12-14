@@ -40,7 +40,7 @@ common=(build/tela render --models "$MODELS"
   --mixed-attention packed --mixed-switch reuse -o packed.mp4
 ```
 
-The example selects 6,336 of 20,746 parents, yielding 39,754 of 82,984 target rows. With a matching guide, substitute `--guide path.mp4` for `--box X Y W H`. The tool tracks the largest detected frontal face, interpolates misses, pads the face and combines neighboring frames. It does not track identity across people. Include mask acquisition and any draft generation when reporting time from an initial image. The mask is a U8 safetensors tensor named `mask`, shaped `[latent_frames, coarse_height/32, coarse_width/32]`, containing only 0 and 1.
+The example selects 6,336 of 20,746 parents, yielding 39,754 of 82,984 target rows. With a matching guide, substitute `--guide path.mp4` for `--box X Y W H`. The tool samples the guide at H3’s 24 fps using the video’s reported frame rate. It tracks the largest detected frontal face, interpolates misses, pads the face and combines neighboring frames. It does not track identity across people. Include mask acquisition and any draft generation when reporting time from an initial image. The mask is a U8 safetensors tensor named `mask`, shaped `[latent_frames, coarse_height/32, coarse_width/32]`, containing only 0 and 1.
 
 Use single-window, unguided LCM with an explicit split, 2× enlargement and a terminal sigma of zero. Mixed runs disable graph replay, reference reuse and step caching. Calibration and dual attention require dense attention and full QKV. Packed attention uses the regular Spark and chunking policies.
 
@@ -77,7 +77,9 @@ Inspect the highest-ranked frames at native scale and play the full clip. The to
 
 ### Same-budget comparison on an RTX 4090
 
-Both clips used 56 frames, 4+2 Pika steps, INT8 DiT and text, a 2× latent upscale, forced audio, Spark and the same guide per pair. In the last two steps all three variants retained every tight face cell. The two wider variants spent exactly the same number of fine cells per span. The table shows mean luma SSIM inside the largest tracked guide face, excluding a five-pixel border, relative to the matching full grid. Larger values mean a closer match.
+Both clips used 56 frames, seed 42, 4+2 Pika steps, INT8 DiT and text, a 2× latent upscale and the same guide per pair. Courtyard used `864x1088` with `--audio none`. Shanghai used `736x1312` with `--audio forced`. Both used `--spark on --cuda-graph off --qkv-chunk off --encode-cache off`. The mask runs used `--mixed-attention packed --mixed-switch reuse`.
+
+In the last two steps all three variants retained every tight face cell. The two wider variants spent exactly the same number of fine cells per span. The table shows mean luma SSIM inside the largest tracked guide face, excluding a five-pixel border, relative to the matching full grid. Larger values mean a closer match.
 
 | Clip | Tight face | Spare cells far away | Spare cells near the face | Fine cells in either wider mask |
 |---|---:|---:|---:|---:|
