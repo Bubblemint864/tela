@@ -261,6 +261,9 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
+  src/models/h3/kernels/mixed.cu
+  src/models/h3/mixed.cpp
+  src/models/h3/mixed_pack.cpp
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
@@ -627,6 +630,7 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp tela_kernels tela_engine)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
+  tela_add_test(cpu h3_mixed_masks tests/cpu/h3_mixed_masks.cpp tela_h3_dit)
   tela_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp tela_h3_dit)
   tela_add_test(cpu lora_universal tests/cpu/lora_universal.cpp tela_lora tela_h3_dit)
   tela_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp tela_h3_dit tela_engine)
@@ -665,6 +669,7 @@ if(TELA_TESTS)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
 
+  tela_add_test(l0 h3_mixed tests/l0/h3_mixed.cu tela_h3_dit)
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
   tela_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp tela_seedvr2)

@@ -1,0 +1,102 @@
+#include "models/h3/mixed.h"
+
+#include "core/log.h"
+#include "core/safetensors.h"
+#include "models/h3/dit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <stdexcept>
+
+namespace tela::model::mixed {
+namespace {
+
+layout::Layout regroup(const layout::Layout& layout, State& state, std::span<const double> coarse, bool packed) {
+  const auto& g = state.grid;
+  auto segments = layout.segments;
+  auto& video = segments.back();
+  const int begin = g.offsets.front();
+  if (video.kind != layout::Kind::video || video.end - video.begin != 4 * g.blocks() ||
+      coarse.size() != 3 * std::size_t(g.blocks()))
+    throw std::invalid_argument("mixed-mask: incompatible switch geometry");
+  auto& fine = state.fine_positions;
+  fine = layout.positions;
+  auto& low = state.coarse_positions;
+  low.assign(fine.begin(), fine.begin() + 3LL * begin);
+  low.insert(low.end(), coarse.begin(), coarse.end());
+  low.insert(low.end(), fine.begin() + 3LL * (begin + 4 * g.blocks()), fine.end());
+
+  std::vector<double> pos(std::size_t(video.begin + g.rows()) * 3);
+  for (int i = 0; i < video.begin; ++i)
+    std::copy_n(layout.positions.data() + 3LL * layout.engine_row[i], 3, pos.data() + 3LL * i);
+  for (int i = 0; i < g.blocks(); ++i) {
+    for (int j = 0; j < 4; ++j)
+      std::copy_n(layout.positions.data() + 3LL * (begin + g.child(i, j)), 3, fine.data() + 3LL * (begin + 4 * i + j));
+    auto* out = pos.data() + 3LL * (video.begin + g.offsets[i] - begin);
+    if (g.fine(i)) std::copy_n(fine.data() + 3LL * (begin + 4 * i), 12, out);
+    else if (packed) {
+      // Packed layout uses each fine group's centroid for the parent.
+      const auto* child = fine.data() + 3LL * (begin + 4 * i);
+      for (int d = 0; d < 3; ++d)
+        out[d] = 0.25 * (child[d] + child[3 + d] + child[6 + d] + child[9 + d]);
+    } else std::copy_n(coarse.data() + 3LL * i, 3, out);
+  }
+  video.end = video.begin + g.rows();
+  video.t = g.rows();
+  video.h = video.w = 1;
+  auto next = layout::regroup(segments, pos, layout.tags);
+  if (next.engine_row[video.begin] != begin) throw std::logic_error("mixed: video offset changed during regroup");
+  if (packed) {
+    fine.clear();
+    low.clear();
+  }
+  return next;
+}
+
+}
+
+void pack(Request& r, const Experiment& experiment, const Switch& source) {
+  if (r.video_h % 4 || r.video_w % 4 || r.layout.segments.empty() || !r.mask_video.empty() || r.mixed.active() ||
+      r.layout_no_kf.rows || r.layout_uncond.rows || !r.control_latent.empty())
+    throw std::invalid_argument("mixed-mask: requires a single full target grid in 64-pixel blocks");
+  const int begin = r.layout.engine_row.at(r.layout.segments.back().begin);
+  const Safetensors file(experiment.mask);
+  const auto& tensor = expect_tensor(file, "mask", Dtype::u8, {r.video_t, r.video_h / 4, r.video_w / 4});
+  const std::span mask(reinterpret_cast<const std::uint8_t*>(file.slice(tensor).ptr()), tensor.bytes);
+  Grid g = plan(r.video_t, r.video_h / 4, r.video_w / 4, mask, begin);
+  const int selected = (g.rows() - g.blocks()) / 3;
+  if (!experiment.key.empty() && (selected == 0 || selected == g.blocks()))
+    throw std::invalid_argument("mixed-key requires both fine and coarse blocks");
+  log("mixed", std::format("fine_blocks={}/{} target_rows={}/{} context_rows={} key={}",
+                           selected, g.blocks(), g.rows(), 4 * g.blocks(), r.layout.rows - 4 * g.blocks(),
+                           experiment.packed ? "packed" : experiment.key.empty() ? "average_copy" : "affine"));
+  if (selected == g.blocks()) return;
+
+  State next;
+  if (!experiment.key.empty()) {
+    const Safetensors key(experiment.key);
+    expect_tensor(key, "affine", Dtype::f32, {block_count, 4, 2, heads * head_dim});
+    auto& a = next.affine;
+    a.resize(std::size_t(block_count) * 8 * heads * head_dim);
+    read_into(key, "affine", a.data(), a.size());
+    if (!std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }))
+      throw std::invalid_argument("mixed-key: non-finite coefficient");
+  }
+  auto video = gather(g, source.noisy, r.video);
+  auto clean = gather(g, source.coarse, r.clean_video);
+  auto noise = gather(g, pool(g, r.noise_video), r.noise_video);
+  std::vector<std::vector<float>> steps;
+  steps.reserve(r.step_noise_video.size());
+  for (const auto& step : r.step_noise_video) steps.push_back(gather(g, pool(g, step), step));
+  next.grid = std::move(g);
+  auto layout = regroup(r.layout, next, source.positions, experiment.packed);
+  r.layout = std::move(layout);
+  r.video = std::move(video);
+  r.clean_video = std::move(clean);
+  r.noise_video = std::move(noise);
+  r.step_noise_video = std::move(steps);
+  r.mixed = std::move(next);
+}
+
+}

@@ -76,6 +76,7 @@ struct RenderState {
   std::vector<engine::Keyframe> guide_clip_keyframes;
   CanvasState canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
+  model::mixed::Switch mixed;
   TwoStagePlan two_stage;
   std::optional<engine::Encoded> stage2_encoded;
   std::optional<engine::GazeSet> stage2_gazes;
@@ -146,6 +147,9 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
                                const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
                                cudaStream_t stream, RenderState& s, engine::RenderResult& out);
+void finish_mixed(const model::Options& opts, model::Model& model, RenderState& s, model::Result& result,
+                  cudaStream_t stream);
+
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
                                 engine::RenderResult& out);

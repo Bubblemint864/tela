@@ -126,6 +126,9 @@ int snap_guide_frames(int raw_frames);
 int resolve_guide_frame_index(int frame_index, int total_frames, int guide_frames);
 void validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int total_frames, bool has_audio);
 
+void couple_switch_noise(model::Request& r, int step, std::uint64_t seed);
+void renoise_switch(const model::Request& fine, model::mixed::Switch& source);
+
 layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
 
 }

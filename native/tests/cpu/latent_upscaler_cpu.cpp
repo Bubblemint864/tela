@@ -208,6 +208,18 @@ void test_validation_guards_and_http_policy() {
   check_err({"resume-step=2", "canvas=foo.safetensors", "denoise=0.5"}, "resume with denoise < 1");
   check_err({"steps=4", "stop-after-step=4"}, "stop == steps");
   check_err({"steps=4", "resume-step=4", "canvas=foo.safetensors"}, "resume == steps");
+  check_err({"mixed-key=key.safetensors"}, "mixed key without mask");
+  check_err({"mixed-mask=mask.safetensors"}, "mixed mask without latent upscaler");
+  check_err({"mixed-mask=m", "mixed-attention=packed", "mixed-key=k", "sampler=lcm",
+             "latent-upscaler=up:5+1:x2", "steps=6"}, "key with packed attention");
+  check_err({"mixed-mask=m", "mixed-switch=reuse", "sampler=lcm", "latent-upscaler=up:5+1:x2", "steps=6"},
+            "dual reuse unsupported");
+  check_err({"mixed-mask=m", "mixed-capture=cap", "sampler=lcm", "latent-upscaler=up:5+1:x2", "steps=6"},
+            "capture and mask together");
+  for (const char* key : {"mixed-mask", "mixed-key", "mixed-capture", "mixed-attention", "mixed-switch"}) {
+    const auto* def = engine::find_option(key, &models::h3::family());
+    require(def && def->http == engine::HttpPolicy::deny, "mixed options must stay local");
+  }
 
   auto check_ok = [](std::initializer_list<std::string_view> pairs, const char* label) {
     const std::vector<std::string_view> v(pairs);
@@ -270,6 +282,33 @@ void test_validation_guards_and_http_policy() {
     require(refine.stage2_attention.warmup == 1.f && refine.stage2_attention.variant == plan::Variant::dense,
             "refine warmup cannot enable Spark");
   }
+}
+
+void test_mixed_switch() {
+  const std::vector<std::string_view> args = {"latent-upscaler=up.safetensors:5+1:x2", "mixed-mask=face.safetensors",
+      "mixed-attention=packed", "mixed-switch=reuse", "sampler=lcm", "knots=1,0.972973,0.923077,0.8,0.571429,0.333333,0"};
+  const auto common = engine::parse(args);
+  models::h3::family().validate(common);
+  auto opts = model::parse(common);
+  const auto reused = models::h3::plan_two_stage_schedule(opts, {}, opts.attention);
+  opts.mixed.reuse_switch = false;
+  const auto predicted = models::h3::plan_two_stage_schedule(opts, {}, opts.attention);
+  require(reused.stage1_stop_after_step == 5 && predicted.stage1_stop_after_step == 6 &&
+          reused.stage2_knots == predicted.stage2_knots && reused.stage2_knots.size() == 2, "late mixed switch");
+  opts.pack.knots.back() = 0.1f;
+  require(!error_of([&] { (void)models::h3::plan_two_stage_schedule(opts, {}, opts.attention); }).empty(), "nonzero final sigma");
+
+  model::Request r;
+  r.video_t = 1;
+  r.video_h = r.video_w = 4;
+  r.sigmas = {0.25f, 0.f};
+  r.noise_video.assign(4 * model::video_in, 2.f);
+  model::mixed::Switch source;
+  source.coarse.assign(model::video_in, -1.f);
+  engine::renoise_switch(r, source);
+  require(source.noisy == std::vector<float>(model::video_in, 0.25f), "re-noise coarse from pooled fine noise");
+  source.coarse.pop_back();
+  require(!error_of([&] { engine::renoise_switch(r, source); }).empty(), "invalid coarse shape");
 }
 
 void test_probe_slab_schedule_and_audio_math() {
@@ -468,6 +507,7 @@ void test_vram_planner_and_c_api_null_guards() {
 int main() {
   test_option_grammar_and_colon_splitter();
   test_validation_guards_and_http_policy();
+  test_mixed_switch();
   test_probe_slab_schedule_and_audio_math();
   test_stage2_geometry_sheet_mp_and_audio_resolve();
   test_vram_planner_and_c_api_null_guards();

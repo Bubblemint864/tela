@@ -512,6 +512,19 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
                   engine::RenderResult& out) {
   pack_request_from_encoded(opts, model, codecs, cond.source(), cond.has_guide, cond.is_pcrg,
                             cond.gazes ? &*cond.gazes : nullptr, cond.gaze_ms, eff_budget_bytes, stream, s, out);
+  if (opts.mixed.enabled()) {
+    s.request.mixed_experiment = true;
+    if (s.wplan.is_windowed() || s.request.layout_uncond.rows || !s.request.mask_video.empty() ||
+        s.request.layout_no_kf.rows)
+      throw engine::ValidationError("mixed resolution needs a single unmasked target layout", "mixed-mask");
+    if (!opts.mixed.reuse_switch) {
+      const int split = opts.latent_upscaler.stage1_steps;
+      engine::couple_switch_noise(s.request, split, s.eff.seed + 1);
+      s.request.save_switch = true;
+      if (!opts.mixed.capture.empty())
+        s.request.capture = {opts.mixed.capture / "coarse.bf16", split, 1};
+    }
+  }
   const bool stage1_two = s.two_stage.active;
   const int stop_step = stage1_two ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
   if (!s.wplan.is_windowed()) {
@@ -571,6 +584,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
         const engine::WindowTokenEstimate est =
             engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
+        // The layout is still dense here. prepare_dit_plan checks the packed rows against the VRAM budget.
+        if (opts.mixed.enabled()) return {true, 0};
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
             est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
@@ -651,7 +666,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   if (opts.latent_upscaler.active()) check_two_stage_upfront(opts, model, s);
   const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
   const int stop_step = s.two_stage.active ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
-  if (stop_step > 0 && stop_step >= steps)
+  if (stop_step > 0 && stop_step >= steps && !(opts.mixed.enabled() && stop_step == steps))
     throw engine::ValidationError(std::format("stop-after-step={} must be < total steps ({})", stop_step, steps),
                                   "stop-after-step");
   if (s.eff_pack.resume_step > 0 && s.eff_pack.resume_step >= steps)

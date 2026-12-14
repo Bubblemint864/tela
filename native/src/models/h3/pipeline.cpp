@@ -106,6 +106,17 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
 
 plan::Settings effective_attention(const model::Options& options) {
   plan::Settings s = options.attention;
+  if (options.mixed.enabled()) {
+    return {.variant = options.mixed.packed ? s.variant : plan::Variant::dense,
+            .warmup = s.warmup,
+            .min_rows = s.min_rows,
+            .topk = s.topk,
+            .tau = s.tau,
+            .reblock_reuse = s.reblock_reuse,
+            .qkv_chunk = options.mixed.packed ? s.qkv_chunk : 0,
+            .swiglu_quant = s.swiglu_quant,
+            .cuda_graph = plan::CudaGraph::off};
+  }
   if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit) {
     s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
   }
@@ -443,6 +454,10 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
     ev.stage = TELA_STAGE_BLOCK, ev.step = step, ev.steps = steps_, ev.block = block, ev.blocks = blocks, ev.cuda_stream = st;
     r->fn(r->ctx, &ev);
   };
+  if (s.request.mixed.active()) {
+    model.progress = &dit_progress;
+    return;
+  }
   dit_progress.on_step_x0 = [](void* ctx, int step, int steps_, const float* denoised, bool is_device,
                                int vt, int vh, int vw, double step_ms, cudaStream_t st) {
     auto* r = static_cast<ProgressRelay*>(ctx);
@@ -621,6 +636,7 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_encode("encode");
       if (s.eff.request) {
+        if (options_.mixed.enabled()) throw engine::ValidationError("mixed resolution requires media inputs", "mixed-mask");
         s.request = engine::request::read(s.eff.request);
         s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
       } else {
@@ -657,6 +673,7 @@ class H3Pipeline final : public engine::Pipeline {
         const double s1_refiner = dit_result.refiner_ms, s1_sample = out.sample_ms, s1_restore = out.restore_ms;
         std::vector<double> s1_steps = std::move(dit_result.step_ms);
         dit_result = run_dit(s, in, stream, out);
+        if (s.request.mixed.active()) models::h3::finish_mixed(options_, model_, s, dit_result, stream);
         out.sample_ms += s1_sample, out.restore_ms += s1_restore, dit_result.refiner_ms += s1_refiner;
         s1_steps.insert(s1_steps.end(), dit_result.step_ms.begin(), dit_result.step_ms.end());
         dit_result.step_ms = std::move(s1_steps);
