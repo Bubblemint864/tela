@@ -205,9 +205,10 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
       throw engine::ValidationError("mixed resolution requires explicit LCM without guidance", "sampler");
     if (!opts.mixed.capture.empty() && !std::filesystem::create_directory(opts.mixed.capture))
       throw engine::ValidationError("mixed-capture requires a fresh directory", "mixed-capture");
-    log("[tela:perf]", std::format("event=mixed_resolution attention={} switch={} qkv_chunk={} graph=off spark=off cache=off",
+    log("[tela:perf]", std::format("event=mixed_resolution attention={} switch={} qkv_chunk={} graph=off spark={} cache=off",
         opts.mixed.packed ? "packed" : opts.mixed.capture.empty() ? "dual" : "capture",
-        opts.mixed.reuse_switch ? "reuse" : "predict", s.eff_attn.qkv_chunk));
+        opts.mixed.reuse_switch ? "reuse" : "predict", s.eff_attn.qkv_chunk,
+        s.eff_attn.variant == plan::Variant::spark ? "on" : "off"));
   }
   const auto [w2, h2] = resolve_upscale_target_size(opts.latent_upscaler, s.geometry.width, s.geometry.height);
   s.two_stage.target_width = w2;

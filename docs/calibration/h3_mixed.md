@@ -42,7 +42,22 @@ common=(build/tela render --models "$MODELS"
 
 The example selects 6,336 of 20,746 parents, yielding 39,754 of 82,984 target rows. With a matching guide, substitute `--guide path.mp4` for `--box X Y W H`. The tool tracks the largest detected frontal face, interpolates misses, pads the face and combines neighboring frames. It does not track identity across people. Include mask acquisition and any draft generation when reporting time from an initial image. The mask is a U8 safetensors tensor named `mask`, shaped `[latent_frames, coarse_height/32, coarse_width/32]`, containing only 0 and 1.
 
-Use single-window, unguided LCM with an explicit split, 2× enlargement and a terminal sigma of zero. Mixed runs disable Spark, graph replay, reference reuse and step caching. Calibration and dual attention require full QKV. Packed attention can use the regular chunking policy. Time ordinary and experimental paths on the same GPU, controlling cache settings, model residency, prompt, references, audio, sequence length, output geometry and quantization. Compare CLI wall time through export separately from `sample_ms`. Capture runs add I/O and memory pressure and must be excluded from timing.
+Use single-window, unguided LCM with an explicit split, 2× enlargement and a terminal sigma of zero. Mixed runs disable graph replay, reference reuse and step caching. Calibration and dual attention require dense attention and full QKV. Packed attention uses the regular Spark and chunking policies.
+
+To measure the gain over Spark, change `--spark off` to `--spark on` for both commands. The normal row thresholds and warmup apply separately to the two stages. Check the effective settings and any fallback in the logs. Inspect the GPU kernels in the last two steps with `scripts/profile_nsys.sh`. A shorter packed sequence can stay dense even when the ordinary render runs sparse attention.
+
+Time ordinary and experimental paths on the same GPU, controlling cache settings, model residency, prompt, references, audio, sequence length, output geometry and quantization. Compare CLI wall time through export separately from `sample_ms`. Capture runs add I/O and memory pressure and must be excluded from timing.
+
+## Track a moving region from the guide
+
+Use the masks from the same cv-tools motion guide supplied to H3. This example follows the person, face and hair in the 30 fps Shanghai guide. It samples 56 output frames at 24 fps and marks a parent as fine when any selected pixel overlaps it during the corresponding H3 latent span.
+
+```bash
+python3 tools/h3_mixed_regions.py --masks masks.npz --keys masks face hair \
+  --size 736 1312 --source-fps 30 --frames 56 --out shanghai.safetensors
+```
+
+Use the base render size and the source mask frame rate. The default `--fit guide` maps the full image. Use `--fit cover` only for center-cropped inputs. Inspect the JSON report for empty frames and spans. Empty spans stay coarse. For B, add `--mixed-mask shanghai.safetensors --mixed-attention packed --mixed-switch reuse` to the same command as A. Record guide creation for both arms and add mask conversion once for B when comparing from raw input.
 
 ## Fit a separate H3 K/V key
 
@@ -57,6 +72,6 @@ The exported key contains four per-layer, per-channel affine maps in FP32. It is
 
 ## Verification
 
-Run the native `h3_mixed_masks` CPU test and `h3_mixed` CUDA test, plus `python3 scripts/test_fit_h3_mixed.py` and `python3 scripts/test_h3_mixed_face.py`. The CUDA test compares small edge cases against an independent double-precision attention reference. The CPU test exercises reordered context, both layouts, noise coupling, malformed masks and keys, and unchanged state on failure.
+Run the native `h3_mixed_masks` CPU test and `h3_mixed` CUDA test, plus `python3 scripts/test_fit_h3_mixed.py`, `python3 scripts/test_h3_mixed_face.py` and `python3 scripts/test_h3_mixed_regions.py`. The CUDA test compares small edge cases against an independent double-precision attention reference. The CPU test exercises reordered context, both layouts, noise coupling, malformed masks and keys, and unchanged state on failure.
 
 For the temporal packing test, point `tools/h3_mixed_masks.py` at a DAVIS 2017 TrainVal archive and the pinned upstream checkout as shown in its docstring. This checks integer indexing against Wan on real object masks. It does not generate videos or measure visual quality.

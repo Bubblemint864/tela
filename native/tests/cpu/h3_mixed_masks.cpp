@@ -2,6 +2,7 @@
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/mixed.h"
+#include "plan/plan.h"
 
 #include <algorithm>
 #include <array>
@@ -160,6 +161,16 @@ void verify_pack(const Scene& s, const mixed::Experiment& exp, std::string_view 
   else
     require(r.mixed.fine_positions == high && r.mixed.coarse_positions == low, "cross-resolution position tables");
   const int count = int(slots.size());
+  if (exp.packed) {
+    const auto order = tela::plan::spark::order(r.layout.plan);
+    require(order.sparse_rows == count + 4, "Spark should include the multi-frame reference and packed video");
+    for (int i = 0; i < count; ++i)
+      require(r.layout.plan.engine_row.at(order.rows.at(4 + i)) == 7 + i, "Spark packed video permutation");
+    auto sorted = order.rows;
+    std::sort(sorted.begin(), sorted.end());
+    require(int(sorted.size()) == r.layout.rows, "Spark lost context rows");
+    for (int i = 0; i < r.layout.rows; ++i) require(sorted[i] == i, "Spark omitted or duplicated a row");
+  }
   for (int i = 0; i < count; ++i) require(r.layout.engine_row.at(19 + i) == 7 + i, "target row permutation");
   const auto shape = r.storage();
   require(shape.t == count && shape.h == patch && shape.w == patch && r.layout.rows == 19 + count &&

@@ -111,8 +111,15 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
 plan::Settings effective_attention(const model::Options& options) {
   plan::Settings s = options.attention;
   if (options.mixed.enabled()) {
-    return {.variant = plan::Variant::dense, .qkv_chunk = options.mixed.packed ? s.qkv_chunk : 0,
-            .swiglu_quant = s.swiglu_quant, .cuda_graph = plan::CudaGraph::off};
+    return {.variant = options.mixed.packed ? s.variant : plan::Variant::dense,
+            .warmup = s.warmup,
+            .min_rows = s.min_rows,
+            .topk = s.topk,
+            .tau = s.tau,
+            .reblock_reuse = s.reblock_reuse,
+            .qkv_chunk = options.mixed.packed ? s.qkv_chunk : 0,
+            .swiglu_quant = s.swiglu_quant,
+            .cuda_graph = plan::CudaGraph::off};
   }
   if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit) {
     s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
