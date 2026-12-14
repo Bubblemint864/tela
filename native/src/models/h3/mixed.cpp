@@ -1,12 +1,37 @@
 #include "models/h3/mixed.h"
 
+#include "core/os.h"
 #include "models/h3/config.h"
 
 #include <algorithm>
+#include <atomic>
+#include <format>
 #include <limits>
 #include <stdexcept>
 
 namespace tela::model::mixed {
+
+CaptureFiles::CaptureFiles(const std::filesystem::path& output)
+    : output_(output.filename().empty() ? output.parent_path() : output), pending_(output_) {
+  static std::atomic<std::uint64_t> sequence{0};
+  pending_ += std::format(".partial.{}.{}", os::process_id(), ++sequence);
+  if (output_.empty() || std::filesystem::exists(output_) || !std::filesystem::create_directory(pending_))
+    throw std::invalid_argument("mixed-capture requires a fresh directory");
+}
+
+CaptureFiles::~CaptureFiles() {
+  if (pending_.empty()) return;
+  std::error_code ec;
+  std::filesystem::remove_all(pending_, ec);
+}
+
+void CaptureFiles::publish() {
+  if (std::filesystem::exists(output_) || !std::filesystem::is_regular_file(coarse()) ||
+      !std::filesystem::is_regular_file(fine()))
+    throw std::runtime_error("mixed-capture: incomplete pair or output directory already exists");
+  os::atomic_replace(pending_, output_);
+  pending_.clear();
+}
 
 Grid plan(int t, int h, int w, std::span<const std::uint8_t> mask, int begin) {
   if (std::min({t, h, w}) <= 0 || begin < 0 || (std::numeric_limits<int>::max() - begin) / 4 / t / h < w ||

@@ -206,13 +206,14 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   if (opts.mixed.enabled()) {
     if (s.eff_pack.sampler != model::Sampler::lcm || !s.eff_pack.guidance.is_default() || s.eff.cfg_scale > 1.f)
       throw engine::ValidationError("mixed resolution requires explicit LCM without guidance", "sampler");
-    if (!opts.mixed.capture.empty() && !std::filesystem::create_directory(opts.mixed.capture))
-      throw engine::ValidationError("mixed-capture requires a fresh directory", "mixed-capture");
-    perf::state().set_field("mixed_resolution",
-        std::format("attention={},switch={},qkv_chunk={},graph=off,spark_requested={},cache=off",
-        opts.mixed.packed ? "packed" : opts.mixed.capture.empty() ? "dual" : "capture",
-        opts.mixed.reuse_switch ? "reuse" : "predict", s.eff_attn.qkv_chunk,
-        s.eff_attn.variant == plan::Variant::spark ? "on" : "off"));
+    if (!opts.mixed.capture.empty()) s.capture.emplace(opts.mixed.capture);
+    const auto mode = opts.mixed.packed ? "packed" : opts.mixed.capture.empty() ? "dual" : "capture";
+    perf::state().set_field(
+        "mixed_resolution",
+        std::format("attention={},switch={},qkv_chunk={},graph=off,spark_requested={},spark_policy={},cache=off",
+                    mode, opts.mixed.reuse_switch ? "reuse" : "predict", s.eff_attn.qkv_chunk,
+                    opts.attention.variant == plan::Variant::spark ? "on" : "off",
+                    s.eff_attn.variant == plan::Variant::spark ? "on" : "off"));
   }
   const auto [w2, h2] = resolve_upscale_target_size(opts.latent_upscaler, s.geometry.width, s.geometry.height);
   s.two_stage.target_width = w2;
@@ -289,11 +290,12 @@ std::vector<float> enlarge(const model::Options& opts, model::Model& model, Rend
     video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, coarse, t, h1, w1, h2, w2,
                                               exec, stream);
   }
-  s.upscale_ms += since_ms(up_t0);
+  const double elapsed = since_ms(up_t0);
+  s.upscale_ms += elapsed;
   s.dit_peak_bytes = std::max({s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity(),
                                engine::current_vram_used_bytes(opts.device)});
   log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
-                                     s.upscale_ms));
+                                     elapsed));
 
   model.arena.release();
   if (model.graph_cache) model.graph_cache->clear();
@@ -346,7 +348,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_attn = s.two_stage.stage2_attention;
   if (opts.latent_upscaler.spark_warmup)
     perf::state().set_field("latent_refine", std::format("spark_requested={},warmup={:g}",
-        s.eff_attn.variant == plan::Variant::spark ? "on" : "off", s.eff_attn.warmup));
+                            opts.attention.variant == plan::Variant::spark ? "on" : "off", s.eff_attn.warmup));
   s.eff_pack.denoise = 1.0f;
   s.eff_pack.resume_step = 0;
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refine &&
@@ -411,7 +413,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   if (opts.mixed.enabled() && s.wplan.is_windowed())
     throw engine::ValidationError("mixed resolution does not support windowed refinement", "mixed-mask");
   s.request.mixed_experiment = opts.mixed.enabled();
-  if (!opts.mixed.capture.empty()) s.request.capture = {opts.mixed.capture / "fine.bf16", 0, 2};
+  if (s.capture) s.request.capture = {s.capture->fine(), 0, 2};
   if (opts.mixed.reuse_switch) engine::renoise_switch(s.request, s.mixed);
   if (!opts.mixed.mask.empty()) model::mixed::pack(s.request, opts.mixed, s.mixed);
   if (!s.wplan.is_windowed()) {

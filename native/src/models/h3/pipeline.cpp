@@ -704,6 +704,7 @@ class H3Pipeline final : public engine::Pipeline {
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
     emit_summary(model_, in, s, decoded, out, dit_ms, since_ms(start));
+    if (s.capture) s.capture->publish();
     return out;
   }
 

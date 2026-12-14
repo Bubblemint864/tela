@@ -50,6 +50,21 @@ struct Capture {
   bool active() const noexcept { return step >= 0; }
 };
 
+// A fitted key needs both resolutions from the same render.
+class CaptureFiles {
+ public:
+  explicit CaptureFiles(const std::filesystem::path& output);
+  ~CaptureFiles();
+  CaptureFiles(const CaptureFiles&) = delete;
+  CaptureFiles& operator=(const CaptureFiles&) = delete;
+  std::filesystem::path coarse() const { return pending_ / "coarse.bf16"; }
+  std::filesystem::path fine() const { return pending_ / "fine.bf16"; }
+  void publish();
+
+ private:
+  std::filesystem::path output_, pending_;
+};
+
 std::vector<float> pool(const Grid& grid, std::span<const float> noise);
 std::vector<float> gather(const Grid& grid, std::span<const float> coarse, std::span<const float> fine);
 void scatter(const Grid& grid, std::span<const float> packed, bool fine, std::span<float> out);

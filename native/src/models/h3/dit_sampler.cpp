@@ -1437,7 +1437,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     gpu::sync_download(stream);
     const auto close_file = [](std::FILE* fp) { std::fclose(fp); };
     std::unique_ptr<std::FILE, decltype(close_file)> file(os::open_file_write(request.capture.output));
-    if (!file || std::fwrite(data.data(), sizeof(data[0]), count, file.get()) != count || std::fflush(file.get()))
+    if (!file || std::fwrite(data.data(), sizeof(data[0]), count, file.get()) != count || std::fclose(file.release()))
       throw std::runtime_error("mixed-capture: cannot save K/V samples");
   }
   if (has_dwd && dwd_capture.video_h != nullptr)

@@ -521,8 +521,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
       const int split = opts.latent_upscaler.stage1_steps;
       engine::couple_switch_noise(s.request, split, s.eff.seed + 1);
       s.request.save_switch = true;
-      if (!opts.mixed.capture.empty())
-        s.request.capture = {opts.mixed.capture / "coarse.bf16", split, 1};
+      if (s.capture) s.request.capture = {s.capture->coarse(), split, 1};
     }
   }
   const bool stage1_two = s.two_stage.active;

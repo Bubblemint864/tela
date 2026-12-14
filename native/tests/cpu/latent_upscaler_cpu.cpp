@@ -284,6 +284,29 @@ void test_validation_guards_and_http_policy() {
   }
 }
 
+void test_mixed_capture_publication() {
+  TempDir td("capture");
+  const auto out = td.dir / "calibration";
+  {
+    model::mixed::CaptureFiles partial(out);
+    check::write_text(partial.coarse(), "coarse");
+    require(!error_of([&] { partial.publish(); }).empty(), "published one half of a capture");
+    require(!fs::exists(out), "incomplete capture became visible");
+  }
+  require(fs::is_empty(td.dir), "abandoned capture was not cleaned up");
+  {
+    model::mixed::CaptureFiles winner(out), other(out);
+    check::write_text(winner.coarse(), "A");
+    check::write_text(winner.fine(), "B");
+    check::write_text(other.coarse(), "other");
+    check::write_text(other.fine(), "other");
+    winner.publish();
+    require(!error_of([&] { other.publish(); }).empty(), "overwrote a completed pair");
+  }
+  require(fs::file_size(out / "coarse.bf16") == 1 && fs::file_size(out / "fine.bf16") == 1, "wrong capture pair");
+  require(!error_of([&] { model::mixed::CaptureFiles existing(out); }).empty(), "reopened existing output");
+}
+
 void test_mixed_switch() {
   const std::vector<std::string_view> args = {"latent-upscaler=up.safetensors:5+1:x2", "mixed-mask=face.safetensors",
       "mixed-attention=packed", "mixed-switch=reuse", "sampler=lcm", "knots=1,0.972973,0.923077,0.8,0.571429,0.333333,0"};
@@ -508,6 +531,7 @@ int main() {
   test_option_grammar_and_colon_splitter();
   test_validation_guards_and_http_policy();
   test_mixed_switch();
+  test_mixed_capture_publication();
   test_probe_slab_schedule_and_audio_math();
   test_stage2_geometry_sheet_mp_and_audio_resolve();
   test_vram_planner_and_c_api_null_guards();

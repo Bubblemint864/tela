@@ -77,6 +77,7 @@ struct RenderState {
   CanvasState canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
   model::mixed::Switch mixed;
+  std::optional<model::mixed::CaptureFiles> capture;
   TwoStagePlan two_stage;
   std::optional<engine::Encoded> stage2_encoded;
   std::optional<engine::GazeSet> stage2_gazes;
