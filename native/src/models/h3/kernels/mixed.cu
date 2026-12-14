@@ -73,7 +73,7 @@ __device__ __forceinline__ void transform(float (&x)[4], const float* gain) {
 
 __device__ __forceinline__ void load_key(const __nv_bfloat16* src, const __nv_bfloat16* norm, int lane, float (&x)[4]) {
   attn::unpack_bf16x4(*reinterpret_cast<const uint2*>(src + k_inner), x);
-  attn::apply_norm(x, norm, eps, lane);
+  attn::apply_norm_rope<attn::RowTransform::norm>(x, norm, nullptr, eps, 0, lane);
 }
 
 __global__ void sample_kernel(const __nv_bfloat16* qkv, const __nv_bfloat16* k_norm, int begin, int blocks,
@@ -134,7 +134,7 @@ __global__ void prepare(Views view, bool fine, int first, const __nv_bfloat16* q
     transform(k, gain);
     transform(v, gain + 2 * k_inner);
   }
-  attn::apply_rope(k, rope, key, lane);
+  attn::apply_norm_rope<attn::RowTransform::rope>(k, nullptr, rope, 0.f, key, lane);
   const auto offset = key * a.row_stride + local;
   *reinterpret_cast<uint2*>(a.k + offset) = attn::pack_bf16x4(k);
   *reinterpret_cast<uint2*>(a.k + a.kv_rows * a.row_stride + offset) = attn::pack_bf16x4(v);
