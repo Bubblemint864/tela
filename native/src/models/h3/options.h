@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,6 +41,7 @@ struct LatentUpscalerSpec {
   int stage1_steps = 0;
   int stage2_steps = 0;
   float split_sigma = 0.f;
+  std::optional<float> spark_warmup;
   float denoise = 0.f;
   float scale = 2.0f;
   int width = 0, height = 0;

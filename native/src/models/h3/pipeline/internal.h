@@ -54,6 +54,7 @@ struct TwoStagePlan {
   int target_height = 0;
   std::vector<float> stage1_knots;
   std::vector<float> stage2_knots;
+  plan::Settings stage2_attention;
   int stage1_stop_after_step = 0;
   float split_sigma = 0.f;
 };
@@ -138,7 +139,8 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
-TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
+TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head,
+                                     const plan::Settings& attention);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,

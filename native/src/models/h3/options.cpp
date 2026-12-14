@@ -686,7 +686,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
-    fail(key, value, "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>]");
+    fail(key, value, "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>]"
+                     "[:denoise=<d>][:spark-warmup=<fraction>]");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
@@ -720,7 +721,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, or :denoise=<d>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, "
+               "or :spark-warmup=<fraction>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -733,6 +735,11 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
       spec.split_sigma = s;
       has_split_sigma = true;
+    } else if (mk == "spark-warmup") {
+      if (spec.spark_warmup) fail(key, value, "duplicate spark-warmup modifier");
+      const float warmup = number<float>(key, value, mv);
+      if (warmup < 0.f || warmup > 1.f) fail(key, value, "spark-warmup must be in [0, 1]");
+      spec.spark_warmup = warmup;
     } else if (mk == "denoise") {
       if (has_denoise) fail(key, value, "duplicate denoise modifier");
       const float d = number<float>(key, value, mv);
@@ -752,11 +759,13 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.height = h;
       has_size = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, or size)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, size, or spark-warmup)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
+  if (spec.spark_warmup && !has_split_steps && !has_denoise)
+    fail(key, value, ":spark-warmup requires :<S1>+<S2> or :denoise=<d>");
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;
