@@ -711,6 +711,7 @@ if(TELA_TESTS)
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
+  tela_add_test(l1 audio_vae_prep tests/l1/audio_vae_prep.cpp tela_h3_pipeline)
   tela_add_test(l1 core_ring tests/l1/core_ring.cu tela_core)
   tela_add_test(l1 engine_render tests/l1/engine_render.cpp tela_engine)
   tela_add_test(l1 kernels_attn_dense tests/l1/kernels_attn_dense.cpp tela_kernels)

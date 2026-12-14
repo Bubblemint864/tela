@@ -626,9 +626,15 @@ void Codecs::start_prep(const tela_inputs& in, const Geometry& g, bool need_guid
     });
   }
   if (need_sound && g.has_any_vae_audio()) {
+    Impl* audio = impl_->can_keep_resident() ? impl_.get() : nullptr;
     impl_->prep_sound_waves = std::async(
-        std::launch::async, [guides, g_guides = g.guides, sa_in, g_sa = g.standalone_audios] {
-          return resample_sound_waves(guides, g_guides, sa_in, g_sa);
+        std::launch::async, [guides, g_guides = g.guides, sa_in, g_sa = g.standalone_audios, audio] {
+          auto waves = resample_sound_waves(guides, g_guides, sa_in, g_sa);
+          if (audio) {
+            gpu::DeviceGuard dg(audio->device);
+            audio->ensure_audio();
+          }
+          return waves;
         });
   }
 }
