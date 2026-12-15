@@ -54,9 +54,8 @@ inline std::string usage_text() {
       "       [--refiner-residency auto|host] (H3 only, host uses about 1.5 GiB of system RAM)\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin[:carry]|warmup[:steps[:carry]]]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
-      "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
+      "hud:   --preview <auto|on|off|linear|vae|path>[:fps=<N>] (default auto: live HUD on TTY; auto-downloads 9.9 MB taeh3_decoder_int8.safetensors or uses taeh3.safetensors / linear fallback)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"
-      "       --preview-tae <auto|off|path>[:fps=<N>] (H3 only: live neural video preview via taeh3.safetensors)\n"
       "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_FFMPEG, TELA_FFPROBE, TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY, TELA_OFFLINE, HF_TOKEN, CIVITAI_TOKEN";
 }
 
@@ -109,9 +108,13 @@ struct FlagCursor {
 inline int requested_preview_mode(const std::vector<std::string>& options) {
   int mode = TELA_PREVIEW_AUTO;
   for (const std::string& o : options) {
-    if (!o.starts_with("preview=")) continue;
-    const std::string v = ascii_lower(o.substr(8));
-    mode = v == "auto" ? TELA_PREVIEW_AUTO : (v == "off" || v == "0" || v == "false") ? TELA_PREVIEW_OFF : TELA_PREVIEW_ON;
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "reset" && (!has_eq || v.empty() || ascii_lower(v) == "on" || v == "1" || ascii_lower(v) == "true")) {
+      mode = TELA_PREVIEW_AUTO;
+      continue;
+    }
+    if (k != "preview") continue;
+    mode = static_cast<int>(engine::parse_preview_spec("preview", v).hud);
   }
   return mode;
 }

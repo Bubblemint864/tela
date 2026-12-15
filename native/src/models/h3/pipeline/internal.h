@@ -32,6 +32,8 @@ struct ProgressRelay {
   void* ctx = nullptr;
   const std::atomic<bool>* cancel = nullptr;
   tae::Decoder* tae = nullptr;
+  tae::Decoder* (*try_upgrade_tae)(void*) = nullptr;
+  void* upgrade_ctx = nullptr;
   engine::PreviewFramesView* tae_view = nullptr;
   float tae_fps = 0.f;
   bool tae_allow_graph = true;

@@ -863,6 +863,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
         pending_raw_h_ = multi_h;
         pending_raw_period_ms_ = period_ms;
         raw_frames_dirty_ = true;
+        latent_dirty_ = false;
         has_decoded_rgb_ = false;
         update_timing_locked();
       }
@@ -885,6 +886,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
       decoded_preview_rgb_ = std::move(sharp);
       if (!apc.empty()) kitty_apc_ = std::move(apc);
       raw_frames_dirty_ = false;
+      latent_dirty_ = false;
       has_decoded_rgb_ = true;
       update_timing_locked();
     }
@@ -1079,7 +1081,6 @@ void PreviewHud::on_event(const tela_progress_event& ev) {
 void PreviewHud::worker_loop() {
   std::vector<float> local_z0;
   std::vector<std::uint8_t> full_rgb, frame_rgb;
-  constexpr auto k_anim_period = std::chrono::milliseconds(220);
   {
     std::lock_guard<std::mutex> lock(mu_);
     last_anim_t_ = Clock::now();

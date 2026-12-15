@@ -315,7 +315,7 @@ void run() {
 
 namespace {
 
-void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
+TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path& h3_bin) {
   require(cli::parse_metadata_mode("none") == cli::MetadataMode::none, "parse none");
   require(cli::parse_metadata_mode("NONE") == cli::MetadataMode::none, "parse NONE");
   require(cli::parse_metadata_mode(" sidecar ") == cli::MetadataMode::sidecar, "parse sidecar");
@@ -642,6 +642,485 @@ TEST_NOINLINE void test_low_step_no_lora_warning() {
   }
 }
 
+TEST_NOINLINE void test_doctor_diagnostics(const fs::path& scratch, const fs::path& h3_bin, int argc, char** argv) {
+  const fs::path doc_cache = scratch / "doc_cache";
+  const fs::path doc_spill = scratch / "doc_spill";
+  fs::create_directories(doc_cache / "w4a4");
+  fs::create_directories(doc_cache / "nvfp4");
+  fs::create_directories(doc_cache / "text-w4a16");
+  fs::create_directories(doc_cache / "prompts");
+  fs::create_directories(doc_spill);
+  std::ofstream(doc_cache / "nvfp4" / "k1.safetensors") << std::string(1024, 'a');
+  std::ofstream(doc_cache / "text-w4a16" / "t1.bin") << std::string(2048, 'b');
+  std::ofstream(doc_cache / "prompts" / "p1.bin") << std::string(512, 'c');
+
+  check::EnvGuard g_tc("TELA_CACHE", doc_cache.string()),
+                  g_sd("TELA_SPILL_DIR", doc_spill.string()),
+                  g_rb("TELA_RAM_BUDGET", "12gb"),
+                  g_vb("TELA_VRAM_BUDGET", "16gb"),
+                  g_pc("TELA_PRELOAD_CODECS", "on");
+
+  const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
+  require(drep.os_name == (tela::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+  {
+    const fs::path bad_ff = scratch / "no_such_ffmpeg";
+    check::EnvGuard g_bad_ff("TELA_FFMPEG", bad_ff.string()), g_bad_fp("TELA_FFPROBE", bad_ff.string());
+    const cli::DoctorReport bad_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+    require(!bad_doc.ffmpeg_ok && bad_doc.ffmpeg_version.empty() && !bad_doc.ffprobe_ok,
+            "doctor handles invalid TELA_FFMPEG/TELA_FFPROBE without crashing");
+    require(bad_doc.env_overrides.count("TELA_FFMPEG") == 1 && bad_doc.env_overrides.count("TELA_FFPROBE") == 1,
+            "doctor records TELA_FFMPEG/TELA_FFPROBE overrides");
+    {
+      const fs::path space_dir = scratch / "bin with spaces";
+      fs::create_directories(space_dir);
+      const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
+      fs::path self_exe = tela::os::executable_dir() /
+                          (tela::os::k_is_windows ? "test_engine_options.exe" : "test_engine_options");
+      if (!fs::is_regular_file(self_exe) && argc > 0 && argv[0]) self_exe = tela::parse::path_from_utf8(argv[0]);
+      fs::copy_file(self_exe, copied_ff, fs::copy_options::overwrite_existing);
+      const std::string sep = tela::os::k_is_windows ? ";" : ":";
+      const std::string cur_path = tela::os::env_var("PATH");
+      const std::string exe_dir_str = tela::parse::utf8_from_path(tela::os::executable_dir());
+      check::EnvGuard g_path("PATH", cur_path.empty() ? exe_dir_str : (exe_dir_str + sep + cur_path));
+      check::EnvGuard g_sp_ff("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff));
+      const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+      require(sp_doc.ffmpeg_ok && sp_doc.ffmpeg_version.find("ffmpeg version stub") != std::string::npos,
+              "doctor probes TELA_FFMPEG with spaces via os::Process directly");
+    }
+  }
+  require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
+          "doctor probes spill_dir writable and free bytes");
+  require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");
+  require(drep.env_overrides.count("TELA_RAM_BUDGET") == 1 &&
+              drep.env_overrides.count("TELA_VRAM_BUDGET") == 1 &&
+              drep.env_overrides.count("TELA_SPILL_DIR") == 1 &&
+              drep.env_overrides.count("TELA_PRELOAD_CODECS") == 1,
+          "doctor captures all active env overrides");
+  require(drep.cache_subdirs.size() >= 3, "doctor scans additional cache subdirs");
+  const auto djson = cli::doctor::to_json(drep);
+  require(djson["host"]["os"] == drep.os_name &&
+              djson["host"].contains("effective_available_bytes") &&
+              djson["host"].contains("pin_free_bytes") &&
+              djson["host"].contains("allow_pin") &&
+              djson["host"]["ram_budget_bytes"] == (std::size_t(12) << 30) &&
+              djson["host"].contains("unified") &&
+              djson["host"]["env"]["TELA_RAM_BUDGET"] == "12gb" &&
+              djson["spill"]["dir"] == doc_spill.string() &&
+              djson["spill"]["writable"] == true &&
+              djson["assets"].contains("presets") &&
+              djson["cache"].contains("subdirs") &&
+              djson["gpu"].contains("unified"),
+          "doctor JSON includes all upgraded diagnostics");
+
+  cli::DoctorReport rich = drep;
+  rich.cuda_ok = true;
+  rich.gpu_name = "RTX 4090";
+  rich.cc = 89;
+  rich.driver_version = 12080;
+  rich.runtime_version = 12080;
+  rich.support_status = "supported";
+  rich.vram_free_bytes = 20ull << 30;
+  rich.vram_total_bytes = 24ull << 30;
+  rich.models_dir = scratch;
+  rich.models_free_bytes = 50ull << 30;
+  rich.roots = {{scratch, "explicit", true}};
+  rich.missing_components = {"text_encoders", "vae"};
+  rich.presets = {"default.txt", "viggle-remake.txt"};
+  rich.codec_gazer = true;
+  const std::string rich_txt = cli::format_doctor_text(rich, false);
+  require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
+              rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
+              rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
+              rich_txt.find("free=50.0 GiB") != std::string::npos &&
+              rich_txt.find("codec_gazer=on") != std::string::npos &&
+              rich_txt.find("os=" + rich.os_name) != std::string::npos &&
+              rich_txt.find("TELA_RAM_BUDGET=12.0 GiB") != std::string::npos &&
+              rich_txt.find("spill") != std::string::npos &&
+              rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
+              rich_txt.find("nvfp4=1") != std::string::npos,
+          "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
+
+  {
+    cli::DoctorReport no_img = rich;
+    no_img.kernel_image_ok = false;
+    no_img.kernel_image_error = "cudaErrorNoKernelImageForDevice";
+    no_img.compiled_archs = "86,89";
+    no_img.cc = 120;
+    no_img.support_status = "no_kernel_image";
+    no_img.checkpoints = {{"m.safetensors", "h3", "INT4", 1, "", {}, true, true}};
+    require(!no_img.is_healthy(), "no_kernel_image marks doctor unhealthy");
+    const std::string no_img_txt = cli::format_doctor_text(no_img, false);
+    require(no_img_txt.find("no_kernel_image (built for [86,89]; rebuild with -DCMAKE_CUDA_ARCHITECTURES=120)") !=
+                std::string::npos &&
+                no_img_txt.find("archs=86,89") != std::string::npos,
+            "no_kernel_image doctor text explains arch mismatch: " + no_img_txt);
+    const auto no_img_j = cli::doctor::to_json(no_img);
+    require(no_img_j["gpu"]["kernel_image_ok"] == false &&
+                no_img_j["gpu"]["kernel_image_error"] == "cudaErrorNoKernelImageForDevice" &&
+                no_img_j["gpu"]["support"] == "no_kernel_image" &&
+                no_img_j["build"]["cuda_architectures"] == "86,89",
+            "doctor json exposes kernel_image_ok, kernel_image_error, and cuda_architectures");
+
+    cli::DoctorReport cuda_err{};
+    cuda_err.cuda_ok = false;
+    cuda_err.kernel_image_error = "cudaErrorInsufficientDriver";
+    require(cli::format_doctor_text(cuda_err, false).find("cudaErrorInsufficientDriver") != std::string::npos,
+            "doctor text prints exact CUDA error name when device probe fails");
+  }
+
+#ifndef _WIN32
+  if (::geteuid() != 0) {
+    const fs::path ro_cache = scratch / "ro_cache";
+    fs::create_directories(ro_cache / "w4a4");
+    fs::permissions(ro_cache / "w4a4", fs::perms::owner_read | fs::perms::owner_exec,
+                    fs::perm_options::replace);
+    const tela::ScopeGuard restore_ro{[&] {
+      std::error_code pec;
+      fs::permissions(ro_cache / "w4a4", fs::perms::owner_all, fs::perm_options::replace, pec);
+    }};
+    check::EnvGuard g_ro_cache("TELA_CACHE", ro_cache.string());
+    const cli::DoctorReport ro_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
+    require(!ro_doc.cache_writable && !ro_doc.is_healthy(),
+            "read-only w4a4 cache is detected as non-writable and unhealthy");
+    require(cli::doctor::to_json(ro_doc)["cache"]["writable"] == false &&
+                cli::format_doctor_text(ro_doc, false).find("read-only") != std::string::npos,
+            "read-only cache reported in doctor JSON and text");
+  }
+#endif
+
+  {
+    const fs::path diag_models = scratch / "diag_models";
+    fs::create_directories(diag_models / "text_encoders" / "qwen3_sharded");
+    fs::create_directories(diag_models / "loras" / "pack_a");
+    fs::create_directories(diag_models / "vae");
+    std::ofstream(diag_models / "text_encoders" / "qwen3_sharded" / "model.safetensors.index.json") << "{}";
+    std::ofstream(diag_models / "loras" / "pack_a" / "style.safetensors") << "stub";
+    std::error_code sym_ec;
+    fs::create_symlink(scratch / "nonexistent_target.safetensors",
+                       diag_models / "loras" / "broken_link.safetensors", sym_ec);
+    const cli::DoctorReport scan_doc = cli::collect_doctor_report(0, diag_models);
+    require(scan_doc.text_encoders == std::vector<std::string>{"qwen3_sharded"} &&
+                scan_doc.loras == std::vector<std::string>{"pack_a/style.safetensors"},
+            "doctor detects sharded text_encoders and depth-2 loras while skipping broken symlinks");
+  }
+
+  {
+    const fs::path doc_home = scratch / "doc_env_home";
+    const fs::path missing_models = scratch / "missing_tela_models";
+    fs::create_directories(doc_home);
+    check::EnvGuard g_h("HOME", doc_home.string()), g_u("USERPROFILE", doc_home.string()),
+        g_tm("TELA_MODELS", missing_models.string()), g_cm("COMFYUI_MODELS", (scratch / "comfy_env").string()),
+        g_c("TELA_CACHE", (scratch / "cache_env").string()), g_gl("TELA_GPU_LIMIT", "80%"),
+        g_od("TELA_OUTPUT_DIR", (scratch / "out_env").string()), g_crf("TELA_CRF", "19"),
+        g_pp("TELA_PREVIEW_PROTO", "halfblock"), g_key("TELA_API_KEY", "sk-secret-never-leak");
+    const cli::DoctorReport env_doc = cli::collect_doctor_report(0);
+    for (const char* k : {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_GPU_LIMIT",
+                          "TELA_OUTPUT_DIR", "TELA_CRF", "TELA_PREVIEW_PROTO"}) {
+      require(env_doc.env_overrides.count(k) == 1, std::string("doctor env_overrides includes ") + k);
+    }
+    require(env_doc.env_overrides.count("TELA_API_KEY") == 0, "doctor never exposes TELA_API_KEY");
+    const std::string env_txt = cli::format_doctor_text(env_doc, false);
+    const std::string env_j = cli::doctor::to_json(env_doc).dump();
+    require(env_txt.find("sk-secret-never-leak") == std::string::npos &&
+                env_txt.find("TELA_API_KEY") == std::string::npos &&
+                env_j.find("sk-secret-never-leak") == std::string::npos &&
+                env_j.find("TELA_API_KEY") == std::string::npos,
+            "TELA_API_KEY must not leak in doctor text or JSON");
+    require(env_txt.find("(missing)") != std::string::npos &&
+                env_txt.find("create ~/.tela/models/") != std::string::npos,
+            "missing TELA_MODELS root shows (missing) and setup hint: " + env_txt);
+  }
+
+  const CliResult hlp_env = run_h3(h3_bin, {"--help"});
+  require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
+              hlp_env.output.find("TELA_SPILL_DIR") != std::string::npos,
+          "--help env lists TELA_RAM_BUDGET and TELA_SPILL_DIR");
+}
+
+TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
+  require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
+  {
+    const model::Options c1 = parse({"ref-tokens=codec:0.5"});
+    require(c1.codec_opsd.mode == engine::RefTokensMode::codec && c1.codec_opsd.is_enabled &&
+                c1.codec_opsd.video_drop == 0.5f && c1.codec_opsd.lora.empty(),
+            "ref-tokens=codec:0.5 is training-free by default");
+    const model::Options c2 = parse({"ref-tokens=codec:threshold"});
+    require(c2.codec_opsd.mode == engine::RefTokensMode::codec && !c2.codec_opsd.video_drop.has_value(),
+            "ref-tokens=codec:threshold");
+    const model::Options p1 = parse({"ref-tokens=pcrg"});
+    require(p1.codec_opsd.mode == engine::RefTokensMode::pcrg && p1.codec_opsd.is_enabled &&
+                p1.codec_opsd.video_drop == 0.70f && p1.codec_opsd.pcrg_sigma == 0.40f && p1.codec_opsd.lora.empty(),
+            "ref-tokens=pcrg defaults drop=0.70 sigma=0.40 training-free");
+    const model::Options p2 = parse({"lora=pika.safetensors:1.0", "lora=opsd.safetensors:0.5:ref", "ref-tokens=pcrg:0.6:0.35"});
+    require(p2.loras.size() == 1 && p2.loras[0].path == "pika.safetensors" &&
+                p2.codec_opsd.mode == engine::RefTokensMode::pcrg && p2.codec_opsd.video_drop == 0.6f &&
+                p2.codec_opsd.pcrg_sigma == 0.35f && p2.codec_opsd.lora == "opsd.safetensors" &&
+                p2.codec_opsd.lora_strength == 0.5f,
+            "lora ...:ref composes orthogonally with fold/branch loras and ref-tokens=pcrg");
+    require(parse({"ref-mask=mask.png"}).codec_opsd.ref_mask == "mask.png" &&
+                parse({"ref-mask=mask.png", "ref-mask=off"}).codec_opsd.ref_mask.empty(),
+            "ref-mask sets and clears path");
+    require(!parse({"ref-vlm-drop=off"}).codec_opsd.is_vlm_drop &&
+                parse({"ref-vlm-drop=off", "ref-vlm-drop=on"}).codec_opsd.is_vlm_drop,
+            "ref-vlm-drop toggles is_vlm_drop");
+    const model::Options pr = parse({"prompt-refs=s2,g0,s0,s2"});
+    require(pr.prompt_refs.sheets == std::vector<int>({0, 2}) && pr.prompt_refs.guides == std::vector<int>({0}) &&
+                pr.pack.prompt_refs == pr.prompt_refs && parse({"prompt-refs=none"}, pr).pack.prompt_refs.empty(),
+            "prompt-refs parses sorted unique sheet/guide indices and clears on none");
+    expect_rejected("prompt-refs=x0", "prompt-refs");
+    expect_rejected("prompt-refs=s-1", "prompt-refs");
+    expect_rejected("ref-vae=off", "ref-vae");
+    {
+      const engine::ModelSpec unsup{.family = "seedvr2", .supports_prompt_refs = false};
+      const engine::ModelSpec sup{.family = "h3", .supports_prompt_refs = true};
+      require(check::error_of([&] { engine::validate_prompt_refs(pr, unsup); }).find("does not support") !=
+                      std::string::npos &&
+                  check::error_of([&] { engine::validate_prompt_refs(pr, sup); }).empty() &&
+                  check::error_of([&] { engine::validate_prompt_refs(engine::Options{}, unsup); }).empty(),
+              "validate_prompt_refs rejects unsupported families and accepts supports_prompt_refs=true");
+    }
+    const model::Options pf = parse({"ref-tokens=full"}, p2);
+    require(pf.codec_opsd.mode == engine::RefTokensMode::full && !pf.codec_opsd.is_enabled, "ref-tokens=full disables pruning");
+  }
+  for (const char* bad_rt : {"ref-tokens=", "ref-tokens=bogus", "ref-tokens=full:0.5", "ref-tokens=codec:1.2",
+                             "ref-tokens=codec:0", "ref-tokens=pcrg:1.0", "ref-tokens=pcrg:0.7:1.5",
+                             "ref-tokens=pcrg:0.7:0.4:extra"}) {
+    expect_rejected(bad_rt, "ref-tokens");
+  }
+  require(parse({"step-cache=tea"}).attention.step_cache == plan::StepCache::tea &&
+              parse({"step_cache=taylor"}).attention.step_cache == plan::StepCache::taylor,
+          "step-cache=tea and taylor parse cleanly");
+  expect_rejected("step-cache=bad", "step-cache");
+  require(parse({"qkv-chunk=auto"}).attention.qkv_chunk == -1 &&
+              parse({"qkv-chunk=off"}).attention.qkv_chunk == 0 &&
+              parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
+          "qkv-chunk parses through engine options");
+  expect_rejected("qkv-chunk=100", "qkv-chunk");
+  {
+    const auto host = parse({"refiner-residency=host"});
+    const auto automatic = parse({"refiner-residency=auto"}, host);
+    require(!base.force_host_refiner && host.force_host_refiner && !automatic.force_host_refiner,
+            "H3 refiner placement defaults to auto and can be reset");
+    require(host.attention.qkv_chunk == base.attention.qkv_chunk && host.vram_budget_bytes == base.vram_budget_bytes,
+            "refiner placement preserves chunk and VRAM settings");
+    const std::vector<lora::File> branch = {{"test.safetensors", 1.f, lora::Apply::branch}};
+    require(model::needs_weight_reload(true, automatic, host, {}, {}, {}, {}) &&
+                model::needs_weight_reload(true, host, automatic, {}, {}, {}, {}),
+            "changing H3 refiner placement in either direction must reload weights");
+    require(!model::needs_weight_reload(true, host, host, {}, {}, {}, branch),
+            "same-placement branch swaps must reuse weights");
+    expect_rejected("refiner-residency=gpu", "refiner-residency");
+  }
+  require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
+              !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
+              parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,
+          "swiglu-quant parses through engine options and defaults to on");
+  expect_rejected("swiglu-quant=auto", "swiglu-quant");
+  expect_rejected("step-cache=on", "step-cache");
+  {
+    using engine::WindowBlend;
+    using engine::WindowBlendMode;
+    require(base.window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                parse({"window-blend=pin"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                parse({"window-blend=pin:full"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                parse({"window-blend=pin:auto"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
+                parse({"window-blend=pin:22"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 22} &&
+                parse({"window_blend=average"}).window_blend == WindowBlend{WindowBlendMode::average, -1, 0} &&
+                parse({"window-blend=auto"}).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                parse({"window-blend=warmup"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 0} &&
+                parse({"window-blend=warmup:4"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 0} &&
+                parse({"window-blend=warmup:4:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 22} &&
+                parse({"window-blend=warmup:auto:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22} &&
+                parse({"window-blend=warmup::22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22},
+            "window-blend parses auto|average|pin[:carry]|warmup[:steps[:carry]]");
+    const model::Options p22 = parse({"window-blend=pin:22"});
+    require(parse({"window-blend=pin"}, p22).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0},
+            "tela_set window-blend=pin resets carry_frames from pin:22");
+    const model::Options w4 = parse({"window-blend=warmup:4:22"});
+    require(parse({"window-blend=auto"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                parse({"reset=on"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0},
+            "tela_set window-blend=auto and reset=on converge cleanly");
+    for (const char* bad_wb : {"window-blend=", "window-blend=bogus", "window-blend=average:4",
+                               "window-blend=auto:1", "window-blend=pin:3", "window-blend=pin:22:extra",
+                               "window-blend=warmup:0", "window-blend=warmup:-1", "window-blend=warmup:4:3",
+                               "window-blend=warmup:4:5:extra"}) {
+      expect_rejected(bad_wb, "window-blend");
+    }
+  }
+  {
+    using engine::AudioWindow;
+    require(!base.pack.has_audio_window() && !base.pack.is_partial_audio_lock(),
+            "audio window defaults to off");
+    const model::Options aw_s = parse({"audio=forced:0.4s-2.8s"});
+    require(aw_s.pack.audio_mode == engine::AudioMode::forced && aw_s.pack.audio_window == AudioWindow{400, 2800} &&
+                aw_s.pack.has_audio_window() && aw_s.pack.is_partial_audio_lock() && aw_s.pack.needs_audio_decode(),
+            "audio=forced:0.4s-2.8s parses float seconds");
+    const model::Options aw_ms = parse({"audio=forced:400ms-2800ms"});
+    require(aw_ms.pack.audio_window == AudioWindow{400, 2800}, "audio=forced:400ms-2800ms parses integer ms");
+    const model::Options aw_mix = parse({"audio=FORCED:0s-1500ms"});
+    require(aw_mix.pack.audio_window == AudioWindow{0, 1500}, "audio=FORCED:0s-1500ms accepts mixed units and case");
+    require(!parse({"audio=forced"}, aw_s).pack.has_audio_window() &&
+                !parse({"audio=generate"}, aw_s).pack.has_audio_window() &&
+                !parse({"audio=none"}, aw_s).pack.has_audio_window() &&
+                !parse({"reset=on"}, aw_s).pack.has_audio_window(),
+            "audio=forced/generate/none and reset=on clear previous audio window");
+    for (const char* bad_aw : {"audio=generate:0.4s-2.8s", "audio=none:0.4s-2.8s", "audio=forced:",
+                               "audio=forced:300-800", "audio=forced:0.4s", "audio=forced:0.4s-0.4s",
+                               "audio=forced:2.8s-0.4s", "audio=forced:400ms-400ms", "audio=forced:800ms-300ms",
+                               "audio=forced:-0.4s-2.8s", "audio=forced:0.4s--2.8s", "audio=forced:400.5ms-800ms",
+                               "audio=forced:0.4s-", "audio=forced:-2.8s", "audio=forced:0.1s-0.2s-0.3s",
+                               "audio=forced:abc-def", "audio=forced:999999999s-1000000000s",
+                               "audio=forced:999999999999ms-9999999999999ms", "audio-window=300-800"}) {
+      expect_rejected(bad_aw, "audio");
+    }
+
+    const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
+    require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
+            "parse_audio_spec splits voice.wav:0.4s-2.8s");
+    const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
+    require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
+            "parse_audio_spec handles Windows drive path with :START-END");
+    const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
+    require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
+            "parse_audio_spec preserves Windows path without range");
+    const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
+    require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
+            "parse_audio_spec preserves Windows drive-relative path without range");
+    const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
+    require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
+            "parse_audio_spec splits Windows drive-relative path with range");
+    const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
+    require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
+            "parse_audio_spec preserves hyphenated filename without range");
+    const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
+    require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
+            "parse_audio_spec preserves colon filename when suffix is not a time window");
+    const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
+    require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
+            "parse_audio_spec parses forced:0.4s-2.8s");
+    for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
+                                 "voice.wav:2.8s-0.4s", "voice.wav:0.4s-0.4s", ":0.4s-2.8s",
+                                 R"(C:\dir\voice.wav:300-800)"}) {
+      bool threw = false;
+      try {
+        (void)cli::parse_audio_spec(bad_spec);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      require(threw, std::string("parse_audio_spec rejects ") + bad_spec);
+    }
+
+    cli::RenderSpec spec;
+    cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
+    require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
+                spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
+            "apply_spec_field splits local audio path and forced window");
+  }
+}
+
+TEST_NOINLINE void test_text_int4_ux() {
+  check::ScratchDir scratch("engine_options_text_int4_ux");
+  const fs::path te_dir = scratch.dir / "text_encoders";
+  fs::create_directories(te_dir);
+  const fs::path w4_file = te_dir / model::k_text_w4a8_file;
+  const fs::path i8_file = te_dir / model::k_text_int8_file;
+
+  const std::vector<std::uint8_t> zeros(4 * 256 * 2, 0);
+  const tela::TensorView tv_bf16{tela::Dtype::bf16, {4, 256}, reinterpret_cast<const std::byte*>(zeros.data()),
+                                 zeros.size()};
+  const tela::TensorView tv_1d{tela::Dtype::bf16, {256}, reinterpret_cast<const std::byte*>(zeros.data()), 256 * 2};
+  const tela::TensorView tv_qkn{tela::Dtype::bf16, {128}, reinterpret_cast<const std::byte*>(zeros.data()), 128 * 2};
+  const tela::TensorView tv_u8{tela::Dtype::u8, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 4};
+  const tela::TensorView tv_f16{tela::Dtype::f16, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 8};
+  const std::vector<std::uint8_t> qkv_buf(512 * 256, 0);
+  const tela::TensorView tv_qkv{tela::Dtype::i8, {384, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                                384 * 256};
+  const tela::TensorView tv_o{tela::Dtype::i8, {256, 128}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                              256 * 128};
+  const tela::TensorView tv_gu{tela::Dtype::i8, {512, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                               512 * 256};
+  const tela::TensorView tv_dn{tela::Dtype::i8, {256, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
+                               256 * 256};
+  const std::vector<std::pair<std::string, tela::TensorView>> i8_tensors = {
+      {"model.embed_tokens.weight", tv_bf16},
+      {"model.layers.0.input_layernorm.weight", tv_1d},
+      {"model.layers.0.self_attn.q_norm.weight", tv_qkn},
+      {"model.layers.0.self_attn.k_norm.weight", tv_qkn},
+      {"model.layers.0.self_attn.qkv_proj.weight", tv_qkv},
+      {"model.layers.0.self_attn.o_proj.weight", tv_o},
+      {"model.layers.0.mlp.gate_up_proj.weight", tv_gu},
+      {"model.layers.0.mlp.down_proj.weight", tv_dn},
+  };
+  tela::write_safetensors(i8_file, i8_tensors);
+  const tela::parse::ModelRoot root{scratch.dir, "explicit"};
+  const fs::path tok_dir = check::repo("native/assets/qwen2-tokenizer");
+
+  model::Options missing_int4 = parse({"quant=text=int4"});
+  model::resolve_text_encoder(missing_int4, std::span(&root, 1), false, false);
+  require(missing_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+              missing_int4.text_encoder == w4_file,
+          "quant=text=int4 without prebuilt int4 file still targets k_text_w4a8_file instead of INT8 repack");
+  const std::string miss_err = check::error_of([&] {
+    (void)tela::text_encoder::open(missing_int4.text_encoder, tok_dir,
+                                   {.precision = missing_int4.text_precision, .load_vision = false});
+  });
+  require(miss_err.find("w4a16") != std::string::npos,
+          "missing prebuilt int4 file must fail fast naming w4a16 opt-in, got: " + miss_err);
+
+  const std::string explicit_i8_arg = "text-encoder=" + i8_file.string();
+  model::Options mismatch_int4 = parse({explicit_i8_arg, "quant=text=int4"});
+  model::resolve_text_encoder(mismatch_int4, std::span(&root, 1), false, false);
+  require(mismatch_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+              mismatch_int4.text_encoder == i8_file,
+          "explicit INT8 text-encoder with quant=text=int4 keeps explicit path and w4a8 precision");
+  const std::string mismatch_err = check::error_of([&] {
+    (void)tela::text_encoder::open(mismatch_int4.text_encoder, tok_dir,
+                                   {.precision = mismatch_int4.text_precision, .load_vision = false});
+  });
+  require(mismatch_err.find("w4a16") != std::string::npos,
+          "explicit INT8 text-encoder with quant=text=int4 must fail fast naming w4a16, got: " + mismatch_err);
+
+  const std::vector<std::pair<std::string, tela::TensorView>> w4_tensors = {
+      {"model.embed_tokens.weight", tv_u8},
+      {"model.layers.0.input_layernorm.weight", tv_1d},
+      {"model.layers.0.self_attn.qkv_proj.q_weight", tv_u8},
+      {"model.layers.0.self_attn.qkv_proj.w_scale", tv_f16},
+  };
+  tela::write_safetensors(w4_file, w4_tensors);
+
+  model::Options opt_int4 = parse({"quant=text=int4"});
+  model::resolve_text_encoder(opt_int4, std::span(&root, 1), false, false);
+  require(opt_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_int4.text_encoder == w4_file,
+          "quant=text=int4 with prebuilt int4 file on disk selects WeightPrecision::w4a8 and int4 file");
+
+  model::Options opt_w4a8 = parse({"quant=text=w4a8"});
+  model::resolve_text_encoder(opt_w4a8, std::span(&root, 1), false, false);
+  require(opt_w4a8.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_w4a8.text_encoder == w4_file,
+          "quant=text=w4a8 selects WeightPrecision::w4a8 and int4 file");
+
+  model::Options opt_w4a16 = parse({"quant=text=w4a16"});
+  model::resolve_text_encoder(opt_w4a16, std::span(&root, 1), false, false);
+  require(opt_w4a16.text_precision == tela::text_encoder::WeightPrecision::int4 && opt_w4a16.text_encoder == i8_file,
+          "quant=text=w4a16 selects legacy WeightPrecision::int4 repack on k_text_int8_file");
+
+  model::Options opt_int8 = parse({"quant=text=int8"});
+  model::resolve_text_encoder(opt_int8, std::span(&root, 1), false, false);
+  require(opt_int8.text_precision == tela::text_encoder::WeightPrecision::int8 && opt_int8.text_encoder == i8_file,
+          "quant=text=int8 selects INT8 file even when prebuilt int4 file is present");
+
+  model::Options opt_auto = parse({"quant=text=auto"});
+  model::resolve_text_encoder(opt_auto, std::span(&root, 1), false, false);
+  require(opt_auto.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_auto.text_encoder == w4_file,
+          "quant=text=auto selects prebuilt int4 file as w4a8");
+
+  const std::string explicit_w4_arg = "text-encoder=" + w4_file.string();
+  model::Options w4_with_w4a16 = parse({explicit_w4_arg, "quant=text=w4a16"});
+  model::resolve_text_encoder(w4_with_w4a16, std::span(&root, 1), false, false);
+  require(w4_with_w4a16.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
+              w4_with_w4a16.text_encoder == w4_file,
+          "explicit prebuilt w4a8 file with quant=text=w4a16 resolves to w4a8 instead of CPU repack");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -802,286 +1281,8 @@ int main(int argc, char** argv) {
                 parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8 &&
                 parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
             "quant=text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16 toggles text precision and default checkpoint");
-    {
-      check::ScratchDir scratch("engine_options_text_int4_ux");
-      const fs::path te_dir = scratch.dir / "text_encoders";
-      fs::create_directories(te_dir);
-      const fs::path w4_file = te_dir / model::k_text_w4a8_file;
-      const fs::path i8_file = te_dir / model::k_text_int8_file;
-
-      const std::vector<std::uint8_t> zeros(4 * 256 * 2, 0);
-      const tela::TensorView tv_bf16{tela::Dtype::bf16, {4, 256}, reinterpret_cast<const std::byte*>(zeros.data()),
-                                     zeros.size()};
-      const tela::TensorView tv_1d{tela::Dtype::bf16, {256}, reinterpret_cast<const std::byte*>(zeros.data()), 256 * 2};
-      const tela::TensorView tv_qkn{tela::Dtype::bf16, {128}, reinterpret_cast<const std::byte*>(zeros.data()), 128 * 2};
-      const tela::TensorView tv_u8{tela::Dtype::u8, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 4};
-      const tela::TensorView tv_f16{tela::Dtype::f16, {4}, reinterpret_cast<const std::byte*>(zeros.data()), 8};
-      const std::vector<std::uint8_t> qkv_buf(512 * 256, 0);
-      const tela::TensorView tv_qkv{tela::Dtype::i8, {384, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
-                                    384 * 256};
-      const tela::TensorView tv_o{tela::Dtype::i8, {256, 128}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
-                                  256 * 128};
-      const tela::TensorView tv_gu{tela::Dtype::i8, {512, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
-                                   512 * 256};
-      const tela::TensorView tv_dn{tela::Dtype::i8, {256, 256}, reinterpret_cast<const std::byte*>(qkv_buf.data()),
-                                   256 * 256};
-      const std::vector<std::pair<std::string, tela::TensorView>> i8_tensors = {
-          {"model.embed_tokens.weight", tv_bf16},
-          {"model.layers.0.input_layernorm.weight", tv_1d},
-          {"model.layers.0.self_attn.q_norm.weight", tv_qkn},
-          {"model.layers.0.self_attn.k_norm.weight", tv_qkn},
-          {"model.layers.0.self_attn.qkv_proj.weight", tv_qkv},
-          {"model.layers.0.self_attn.o_proj.weight", tv_o},
-          {"model.layers.0.mlp.gate_up_proj.weight", tv_gu},
-          {"model.layers.0.mlp.down_proj.weight", tv_dn},
-      };
-      tela::write_safetensors(i8_file, i8_tensors);
-      const tela::parse::ModelRoot root{scratch.dir, "explicit"};
-      const fs::path tok_dir = check::repo("native/assets/qwen2-tokenizer");
-
-      model::Options missing_int4 = parse({"quant=text=int4"});
-      model::resolve_text_encoder(missing_int4, std::span(&root, 1), false, false);
-      require(missing_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                  missing_int4.text_encoder == w4_file,
-              "quant=text=int4 without prebuilt int4 file still targets k_text_w4a8_file instead of INT8 repack");
-      const std::string miss_err = check::error_of([&] {
-        (void)tela::text_encoder::open(missing_int4.text_encoder, tok_dir,
-                                       {.precision = missing_int4.text_precision, .load_vision = false});
-      });
-      require(miss_err.find("w4a16") != std::string::npos,
-              "missing prebuilt int4 file must fail fast naming w4a16 opt-in, got: " + miss_err);
-
-      const std::string explicit_i8_arg = "text-encoder=" + i8_file.string();
-      model::Options mismatch_int4 = parse({explicit_i8_arg, "quant=text=int4"});
-      model::resolve_text_encoder(mismatch_int4, std::span(&root, 1), false, false);
-      require(mismatch_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                  mismatch_int4.text_encoder == i8_file,
-              "explicit INT8 text-encoder with quant=text=int4 keeps explicit path and w4a8 precision");
-      const std::string mismatch_err = check::error_of([&] {
-        (void)tela::text_encoder::open(mismatch_int4.text_encoder, tok_dir,
-                                       {.precision = mismatch_int4.text_precision, .load_vision = false});
-      });
-      require(mismatch_err.find("w4a16") != std::string::npos,
-              "explicit INT8 text-encoder with quant=text=int4 must fail fast naming w4a16, got: " + mismatch_err);
-
-      const std::vector<std::pair<std::string, tela::TensorView>> w4_tensors = {
-          {"model.embed_tokens.weight", tv_u8},
-          {"model.layers.0.input_layernorm.weight", tv_1d},
-          {"model.layers.0.self_attn.qkv_proj.q_weight", tv_u8},
-          {"model.layers.0.self_attn.qkv_proj.w_scale", tv_f16},
-      };
-      tela::write_safetensors(w4_file, w4_tensors);
-
-      model::Options opt_int4 = parse({"quant=text=int4"});
-      model::resolve_text_encoder(opt_int4, std::span(&root, 1), false, false);
-      require(opt_int4.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_int4.text_encoder == w4_file,
-              "quant=text=int4 with prebuilt int4 file on disk selects WeightPrecision::w4a8 and int4 file");
-
-      model::Options opt_w4a8 = parse({"quant=text=w4a8"});
-      model::resolve_text_encoder(opt_w4a8, std::span(&root, 1), false, false);
-      require(opt_w4a8.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_w4a8.text_encoder == w4_file,
-              "quant=text=w4a8 selects WeightPrecision::w4a8 and int4 file");
-
-      model::Options opt_w4a16 = parse({"quant=text=w4a16"});
-      model::resolve_text_encoder(opt_w4a16, std::span(&root, 1), false, false);
-      require(opt_w4a16.text_precision == tela::text_encoder::WeightPrecision::int4 && opt_w4a16.text_encoder == i8_file,
-              "quant=text=w4a16 selects legacy WeightPrecision::int4 repack on k_text_int8_file");
-
-      model::Options opt_int8 = parse({"quant=text=int8"});
-      model::resolve_text_encoder(opt_int8, std::span(&root, 1), false, false);
-      require(opt_int8.text_precision == tela::text_encoder::WeightPrecision::int8 && opt_int8.text_encoder == i8_file,
-              "quant=text=int8 selects INT8 file even when prebuilt int4 file is present");
-
-      model::Options opt_auto = parse({"quant=text=auto"});
-      model::resolve_text_encoder(opt_auto, std::span(&root, 1), false, false);
-      require(opt_auto.text_precision == tela::text_encoder::WeightPrecision::w4a8 && opt_auto.text_encoder == w4_file,
-              "quant=text=auto selects prebuilt int4 file as w4a8");
-
-      const std::string explicit_w4_arg = "text-encoder=" + w4_file.string();
-      model::Options w4_with_w4a16 = parse({explicit_w4_arg, "quant=text=w4a16"});
-      model::resolve_text_encoder(w4_with_w4a16, std::span(&root, 1), false, false);
-      require(w4_with_w4a16.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                  w4_with_w4a16.text_encoder == w4_file,
-              "explicit prebuilt w4a8 file with quant=text=w4a16 resolves to w4a8 instead of CPU repack");
-    }
-    require(base.codec_opsd.mode == engine::RefTokensMode::full && !base.codec_opsd.is_enabled, "ref-tokens defaults to full");
-    {
-      const model::Options c1 = parse({"ref-tokens=codec:0.5"});
-      require(c1.codec_opsd.mode == engine::RefTokensMode::codec && c1.codec_opsd.is_enabled &&
-                  c1.codec_opsd.video_drop == 0.5f && c1.codec_opsd.lora.empty(),
-              "ref-tokens=codec:0.5 is training-free by default");
-      const model::Options c2 = parse({"ref-tokens=codec:threshold"});
-      require(c2.codec_opsd.mode == engine::RefTokensMode::codec && !c2.codec_opsd.video_drop.has_value(),
-              "ref-tokens=codec:threshold");
-      const model::Options p1 = parse({"ref-tokens=pcrg"});
-      require(p1.codec_opsd.mode == engine::RefTokensMode::pcrg && p1.codec_opsd.is_enabled &&
-                  p1.codec_opsd.video_drop == 0.70f && p1.codec_opsd.pcrg_sigma == 0.40f && p1.codec_opsd.lora.empty(),
-              "ref-tokens=pcrg defaults drop=0.70 sigma=0.40 training-free");
-      const model::Options p2 = parse({"lora=pika.safetensors:1.0", "lora=opsd.safetensors:0.5:ref", "ref-tokens=pcrg:0.6:0.35"});
-      require(p2.loras.size() == 1 && p2.loras[0].path == "pika.safetensors" &&
-                  p2.codec_opsd.mode == engine::RefTokensMode::pcrg && p2.codec_opsd.video_drop == 0.6f &&
-                  p2.codec_opsd.pcrg_sigma == 0.35f && p2.codec_opsd.lora == "opsd.safetensors" &&
-                  p2.codec_opsd.lora_strength == 0.5f,
-              "lora ...:ref composes orthogonally with fold/branch loras and ref-tokens=pcrg");
-      require(parse({"ref-mask=mask.png"}).codec_opsd.ref_mask == "mask.png" &&
-                  parse({"ref-mask=mask.png", "ref-mask=off"}).codec_opsd.ref_mask.empty(),
-              "ref-mask sets and clears path");
-      require(!parse({"ref-vlm-drop=off"}).codec_opsd.is_vlm_drop &&
-                  parse({"ref-vlm-drop=off", "ref-vlm-drop=on"}).codec_opsd.is_vlm_drop,
-              "ref-vlm-drop toggles is_vlm_drop");
-      const model::Options pr = parse({"prompt-refs=s2,g0,s0,s2"});
-      require(pr.prompt_refs.sheets == std::vector<int>({0, 2}) && pr.prompt_refs.guides == std::vector<int>({0}) &&
-                  pr.pack.prompt_refs == pr.prompt_refs && parse({"prompt-refs=none"}, pr).pack.prompt_refs.empty(),
-              "prompt-refs parses sorted unique sheet/guide indices and clears on none");
-      expect_rejected("prompt-refs=x0", "prompt-refs");
-      expect_rejected("prompt-refs=s-1", "prompt-refs");
-      expect_rejected("ref-vae=off", "ref-vae");
-      {
-        const engine::ModelSpec unsup{.family = "seedvr2", .supports_prompt_refs = false};
-        const engine::ModelSpec sup{.family = "h3", .supports_prompt_refs = true};
-        require(check::error_of([&] { engine::validate_prompt_refs(pr, unsup); }).find("does not support") !=
-                        std::string::npos &&
-                    check::error_of([&] { engine::validate_prompt_refs(pr, sup); }).empty() &&
-                    check::error_of([&] { engine::validate_prompt_refs(engine::Options{}, unsup); }).empty(),
-                "validate_prompt_refs rejects unsupported families and accepts supports_prompt_refs=true");
-      }
-      const model::Options pf = parse({"ref-tokens=full"}, p2);
-      require(pf.codec_opsd.mode == engine::RefTokensMode::full && !pf.codec_opsd.is_enabled, "ref-tokens=full disables pruning");
-    }
-    for (const char* bad_rt : {"ref-tokens=", "ref-tokens=bogus", "ref-tokens=full:0.5", "ref-tokens=codec:1.2",
-                               "ref-tokens=codec:0", "ref-tokens=pcrg:1.0", "ref-tokens=pcrg:0.7:1.5",
-                               "ref-tokens=pcrg:0.7:0.4:extra"}) {
-      expect_rejected(bad_rt, "ref-tokens");
-    }
-    require(parse({"step-cache=tea"}).attention.step_cache == plan::StepCache::tea &&
-                parse({"step_cache=taylor"}).attention.step_cache == plan::StepCache::taylor,
-            "step-cache=tea and taylor parse cleanly");
-    expect_rejected("step-cache=bad", "step-cache");
-    require(parse({"qkv-chunk=auto"}).attention.qkv_chunk == -1 &&
-                parse({"qkv-chunk=off"}).attention.qkv_chunk == 0 &&
-                parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
-            "qkv-chunk parses through engine options");
-    expect_rejected("qkv-chunk=100", "qkv-chunk");
-    {
-      const auto host = parse({"refiner-residency=host"});
-      const auto automatic = parse({"refiner-residency=auto"}, host);
-      require(!base.force_host_refiner && host.force_host_refiner && !automatic.force_host_refiner,
-              "H3 refiner placement defaults to auto and can be reset");
-      require(host.attention.qkv_chunk == base.attention.qkv_chunk && host.vram_budget_bytes == base.vram_budget_bytes,
-              "refiner placement preserves chunk and VRAM settings");
-      const std::vector<lora::File> branch = {{"test.safetensors", 1.f, lora::Apply::branch}};
-      require(model::needs_weight_reload(true, automatic, host, {}, {}, {}, {}) &&
-                  model::needs_weight_reload(true, host, automatic, {}, {}, {}, {}),
-              "changing H3 refiner placement in either direction must reload weights");
-      require(!model::needs_weight_reload(true, host, host, {}, {}, {}, branch),
-              "same-placement branch swaps must reuse weights");
-      expect_rejected("refiner-residency=gpu", "refiner-residency");
-    }
-    require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
-                !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
-                parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,
-            "swiglu-quant parses through engine options and defaults to on");
-    expect_rejected("swiglu-quant=auto", "swiglu-quant");
-    expect_rejected("step-cache=on", "step-cache");
-    {
-      using engine::WindowBlend;
-      using engine::WindowBlendMode;
-      require(base.window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
-                  parse({"window-blend=pin"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
-                  parse({"window-blend=pin:full"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
-                  parse({"window-blend=pin:auto"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
-                  parse({"window-blend=pin:22"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 22} &&
-                  parse({"window_blend=average"}).window_blend == WindowBlend{WindowBlendMode::average, -1, 0} &&
-                  parse({"window-blend=auto"}).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
-                  parse({"window-blend=warmup"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 0} &&
-                  parse({"window-blend=warmup:4"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 0} &&
-                  parse({"window-blend=warmup:4:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, 4, 22} &&
-                  parse({"window-blend=warmup:auto:22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22} &&
-                  parse({"window-blend=warmup::22"}).window_blend == WindowBlend{WindowBlendMode::warmup, -1, 22},
-              "window-blend parses auto|average|pin[:carry]|warmup[:steps[:carry]]");
-      const model::Options p22 = parse({"window-blend=pin:22"});
-      require(parse({"window-blend=pin"}, p22).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0},
-              "tela_set window-blend=pin resets carry_frames from pin:22");
-      const model::Options w4 = parse({"window-blend=warmup:4:22"});
-      require(parse({"window-blend=auto"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
-                  parse({"reset=on"}, w4).window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0},
-              "tela_set window-blend=auto and reset=on converge cleanly");
-      for (const char* bad_wb : {"window-blend=", "window-blend=bogus", "window-blend=average:4",
-                                 "window-blend=auto:1", "window-blend=pin:3", "window-blend=pin:22:extra",
-                                 "window-blend=warmup:0", "window-blend=warmup:-1", "window-blend=warmup:4:3",
-                                 "window-blend=warmup:4:5:extra"}) {
-        expect_rejected(bad_wb, "window-blend");
-      }
-    }
-    {
-      using engine::AudioWindow;
-      require(!base.pack.has_audio_window() && !base.pack.is_partial_audio_lock(),
-              "audio window defaults to off");
-      const model::Options aw_s = parse({"audio=forced:0.4s-2.8s"});
-      require(aw_s.pack.audio_mode == engine::AudioMode::forced && aw_s.pack.audio_window == AudioWindow{400, 2800} &&
-                  aw_s.pack.has_audio_window() && aw_s.pack.is_partial_audio_lock() && aw_s.pack.needs_audio_decode(),
-              "audio=forced:0.4s-2.8s parses float seconds");
-      const model::Options aw_ms = parse({"audio=forced:400ms-2800ms"});
-      require(aw_ms.pack.audio_window == AudioWindow{400, 2800}, "audio=forced:400ms-2800ms parses integer ms");
-      const model::Options aw_mix = parse({"audio=FORCED:0s-1500ms"});
-      require(aw_mix.pack.audio_window == AudioWindow{0, 1500}, "audio=FORCED:0s-1500ms accepts mixed units and case");
-      require(!parse({"audio=forced"}, aw_s).pack.has_audio_window() &&
-                  !parse({"audio=generate"}, aw_s).pack.has_audio_window() &&
-                  !parse({"audio=none"}, aw_s).pack.has_audio_window() &&
-                  !parse({"reset=on"}, aw_s).pack.has_audio_window(),
-              "audio=forced/generate/none and reset=on clear previous audio window");
-      for (const char* bad_aw : {"audio=generate:0.4s-2.8s", "audio=none:0.4s-2.8s", "audio=forced:",
-                                 "audio=forced:300-800", "audio=forced:0.4s", "audio=forced:0.4s-0.4s",
-                                 "audio=forced:2.8s-0.4s", "audio=forced:400ms-400ms", "audio=forced:800ms-300ms",
-                                 "audio=forced:-0.4s-2.8s", "audio=forced:0.4s--2.8s", "audio=forced:400.5ms-800ms",
-                                 "audio=forced:0.4s-", "audio=forced:-2.8s", "audio=forced:0.1s-0.2s-0.3s",
-                                 "audio=forced:abc-def", "audio=forced:999999999s-1000000000s",
-                                 "audio=forced:999999999999ms-9999999999999ms", "audio-window=300-800"}) {
-        expect_rejected(bad_aw, "audio");
-      }
-
-      const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
-      require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
-              "parse_audio_spec splits voice.wav:0.4s-2.8s");
-      const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
-      require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
-              "parse_audio_spec handles Windows drive path with :START-END");
-      const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
-      require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
-              "parse_audio_spec preserves Windows path without range");
-      const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
-      require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
-              "parse_audio_spec preserves Windows drive-relative path without range");
-      const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
-      require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
-              "parse_audio_spec splits Windows drive-relative path with range");
-      const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
-      require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
-              "parse_audio_spec preserves hyphenated filename without range");
-      const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
-      require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
-              "parse_audio_spec preserves colon filename when suffix is not a time window");
-      const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
-      require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
-              "parse_audio_spec parses forced:0.4s-2.8s");
-      for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
-                                   "voice.wav:2.8s-0.4s", "voice.wav:0.4s-0.4s", ":0.4s-2.8s",
-                                   R"(C:\dir\voice.wav:300-800)"}) {
-        bool threw = false;
-        try {
-          (void)cli::parse_audio_spec(bad_spec);
-        } catch (const std::exception&) {
-          threw = true;
-        }
-        require(threw, std::string("parse_audio_spec rejects ") + bad_spec);
-      }
-
-      cli::RenderSpec spec;
-      cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
-      require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
-                  spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
-              "apply_spec_field splits local audio path and forced window");
-    }
+    test_text_int4_ux();
+    test_ref_tokens_window_audio(base);
 
     {
       const cli::ParsedRef match_ref = cli::parse_ref_spec("face.png:match");
@@ -2466,200 +2667,7 @@ int main(int argc, char** argv) {
                     "--dry-run explicit --checkpoint clears preset and preset_auto");
           }
 
-          {
-            const fs::path doc_cache = scratch / "doc_cache";
-            const fs::path doc_spill = scratch / "doc_spill";
-            fs::create_directories(doc_cache / "w4a4");
-            fs::create_directories(doc_cache / "nvfp4");
-            fs::create_directories(doc_cache / "text-w4a16");
-            fs::create_directories(doc_cache / "prompts");
-            fs::create_directories(doc_spill);
-            std::ofstream(doc_cache / "nvfp4" / "k1.safetensors") << std::string(1024, 'a');
-            std::ofstream(doc_cache / "text-w4a16" / "t1.bin") << std::string(2048, 'b');
-            std::ofstream(doc_cache / "prompts" / "p1.bin") << std::string(512, 'c');
-
-            check::EnvGuard g_tc("TELA_CACHE", doc_cache.string()),
-                            g_sd("TELA_SPILL_DIR", doc_spill.string()),
-                            g_rb("TELA_RAM_BUDGET", "12gb"),
-                            g_vb("TELA_VRAM_BUDGET", "16gb"),
-                            g_pc("TELA_PRELOAD_CODECS", "on");
-
-            const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
-            require(drep.os_name == (tela::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
-            {
-              const fs::path bad_ff = scratch / "no_such_ffmpeg";
-              check::EnvGuard g_bad_ff("TELA_FFMPEG", bad_ff.string()), g_bad_fp("TELA_FFPROBE", bad_ff.string());
-              const cli::DoctorReport bad_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
-              require(!bad_doc.ffmpeg_ok && bad_doc.ffmpeg_version.empty() && !bad_doc.ffprobe_ok,
-                      "doctor handles invalid TELA_FFMPEG/TELA_FFPROBE without crashing");
-              require(bad_doc.env_overrides.count("TELA_FFMPEG") == 1 && bad_doc.env_overrides.count("TELA_FFPROBE") == 1,
-                      "doctor records TELA_FFMPEG/TELA_FFPROBE overrides");
-              {
-                const fs::path space_dir = scratch / "bin with spaces";
-                fs::create_directories(space_dir);
-                const fs::path copied_ff = space_dir / (tela::os::k_is_windows ? "ffmpeg.exe" : "ffmpeg");
-                fs::path self_exe = tela::os::executable_dir() /
-                                    (tela::os::k_is_windows ? "test_engine_options.exe" : "test_engine_options");
-                if (!fs::is_regular_file(self_exe) && argc > 0 && argv[0]) self_exe = tela::parse::path_from_utf8(argv[0]);
-                fs::copy_file(self_exe, copied_ff, fs::copy_options::overwrite_existing);
-                const std::string sep = tela::os::k_is_windows ? ";" : ":";
-                const std::string cur_path = tela::os::env_var("PATH");
-                const std::string exe_dir_str = tela::parse::utf8_from_path(tela::os::executable_dir());
-                check::EnvGuard g_path("PATH", cur_path.empty() ? exe_dir_str : (exe_dir_str + sep + cur_path));
-                check::EnvGuard g_sp_ff("TELA_FFMPEG", tela::parse::utf8_from_path(copied_ff));
-                const cli::DoctorReport sp_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
-                require(sp_doc.ffmpeg_ok && sp_doc.ffmpeg_version.find("ffmpeg version stub") != std::string::npos,
-                        "doctor probes TELA_FFMPEG with spaces via os::Process directly");
-              }
-            }
-            require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
-                    "doctor probes spill_dir writable and free bytes");
-            require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");
-            require(drep.env_overrides.count("TELA_RAM_BUDGET") == 1 &&
-                        drep.env_overrides.count("TELA_VRAM_BUDGET") == 1 &&
-                        drep.env_overrides.count("TELA_SPILL_DIR") == 1 &&
-                        drep.env_overrides.count("TELA_PRELOAD_CODECS") == 1,
-                    "doctor captures all active env overrides");
-            require(drep.cache_subdirs.size() >= 3, "doctor scans additional cache subdirs");
-            const auto djson = cli::doctor::to_json(drep);
-            require(djson["host"]["os"] == drep.os_name &&
-                        djson["host"].contains("effective_available_bytes") &&
-                        djson["host"].contains("pin_free_bytes") &&
-                        djson["host"].contains("allow_pin") &&
-                        djson["host"]["ram_budget_bytes"] == (std::size_t(12) << 30) &&
-                        djson["host"].contains("unified") &&
-                        djson["host"]["env"]["TELA_RAM_BUDGET"] == "12gb" &&
-                        djson["spill"]["dir"] == doc_spill.string() &&
-                        djson["spill"]["writable"] == true &&
-                        djson["assets"].contains("presets") &&
-                        djson["cache"].contains("subdirs") &&
-                        djson["gpu"].contains("unified"),
-                    "doctor JSON includes all upgraded diagnostics");
-
-            cli::DoctorReport rich = drep;
-            rich.cuda_ok = true;
-            rich.gpu_name = "RTX 4090";
-            rich.cc = 89;
-            rich.driver_version = 12080;
-            rich.runtime_version = 12080;
-            rich.support_status = "supported";
-            rich.vram_free_bytes = 20ull << 30;
-            rich.vram_total_bytes = 24ull << 30;
-            rich.models_dir = scratch;
-            rich.models_free_bytes = 50ull << 30;
-            rich.roots = {{scratch, "explicit", true}};
-            rich.missing_components = {"text_encoders", "vae"};
-            rich.presets = {"default.txt", "viggle-remake.txt"};
-            rich.codec_gazer = true;
-            const std::string rich_txt = cli::format_doctor_text(rich, false);
-            require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
-                        rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
-                        rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
-                        rich_txt.find("free=50.0 GiB") != std::string::npos &&
-                        rich_txt.find("codec_gazer=on") != std::string::npos &&
-                        rich_txt.find("os=" + rich.os_name) != std::string::npos &&
-                        rich_txt.find("TELA_RAM_BUDGET=12.0 GiB") != std::string::npos &&
-                        rich_txt.find("spill") != std::string::npos &&
-                        rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
-                        rich_txt.find("nvfp4=1") != std::string::npos,
-                    "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
-
-            {
-              cli::DoctorReport no_img = rich;
-              no_img.kernel_image_ok = false;
-              no_img.kernel_image_error = "cudaErrorNoKernelImageForDevice";
-              no_img.compiled_archs = "86,89";
-              no_img.cc = 120;
-              no_img.support_status = "no_kernel_image";
-              no_img.checkpoints = {{"m.safetensors", "h3", "INT4", 1, "", {}, true, true}};
-              require(!no_img.is_healthy(), "no_kernel_image marks doctor unhealthy");
-              const std::string no_img_txt = cli::format_doctor_text(no_img, false);
-              require(no_img_txt.find("no_kernel_image (built for [86,89]; rebuild with -DCMAKE_CUDA_ARCHITECTURES=120)") !=
-                          std::string::npos &&
-                          no_img_txt.find("archs=86,89") != std::string::npos,
-                      "no_kernel_image doctor text explains arch mismatch: " + no_img_txt);
-              const auto no_img_j = cli::doctor::to_json(no_img);
-              require(no_img_j["gpu"]["kernel_image_ok"] == false &&
-                          no_img_j["gpu"]["kernel_image_error"] == "cudaErrorNoKernelImageForDevice" &&
-                          no_img_j["gpu"]["support"] == "no_kernel_image" &&
-                          no_img_j["build"]["cuda_architectures"] == "86,89",
-                      "doctor json exposes kernel_image_ok, kernel_image_error, and cuda_architectures");
-
-              cli::DoctorReport cuda_err{};
-              cuda_err.cuda_ok = false;
-              cuda_err.kernel_image_error = "cudaErrorInsufficientDriver";
-              require(cli::format_doctor_text(cuda_err, false).find("cudaErrorInsufficientDriver") != std::string::npos,
-                      "doctor text prints exact CUDA error name when device probe fails");
-            }
-
-#ifndef _WIN32
-            if (::geteuid() != 0) {
-              const fs::path ro_cache = scratch / "ro_cache";
-              fs::create_directories(ro_cache / "w4a4");
-              fs::permissions(ro_cache / "w4a4", fs::perms::owner_read | fs::perms::owner_exec,
-                              fs::perm_options::replace);
-              const tela::ScopeGuard restore_ro{[&] {
-                std::error_code pec;
-                fs::permissions(ro_cache / "w4a4", fs::perms::owner_all, fs::perm_options::replace, pec);
-              }};
-              check::EnvGuard g_ro_cache("TELA_CACHE", ro_cache.string());
-              const cli::DoctorReport ro_doc = cli::collect_doctor_report(0, scratch / "no_models_here");
-              require(!ro_doc.cache_writable && !ro_doc.is_healthy(),
-                      "read-only w4a4 cache is detected as non-writable and unhealthy");
-              require(cli::doctor::to_json(ro_doc)["cache"]["writable"] == false &&
-                          cli::format_doctor_text(ro_doc, false).find("read-only") != std::string::npos,
-                      "read-only cache reported in doctor JSON and text");
-            }
-#endif
-
-            {
-              const fs::path diag_models = scratch / "diag_models";
-              fs::create_directories(diag_models / "text_encoders" / "qwen3_sharded");
-              fs::create_directories(diag_models / "loras" / "pack_a");
-              fs::create_directories(diag_models / "vae");
-              std::ofstream(diag_models / "text_encoders" / "qwen3_sharded" / "model.safetensors.index.json") << "{}";
-              std::ofstream(diag_models / "loras" / "pack_a" / "style.safetensors") << "stub";
-              std::error_code sym_ec;
-              fs::create_symlink(scratch / "nonexistent_target.safetensors",
-                                 diag_models / "loras" / "broken_link.safetensors", sym_ec);
-              const cli::DoctorReport scan_doc = cli::collect_doctor_report(0, diag_models);
-              require(scan_doc.text_encoders == std::vector<std::string>{"qwen3_sharded"} &&
-                          scan_doc.loras == std::vector<std::string>{"pack_a/style.safetensors"},
-                      "doctor detects sharded text_encoders and depth-2 loras while skipping broken symlinks");
-            }
-
-            {
-              const fs::path doc_home = scratch / "doc_env_home";
-              const fs::path missing_models = scratch / "missing_tela_models";
-              fs::create_directories(doc_home);
-              check::EnvGuard g_h("HOME", doc_home.string()), g_u("USERPROFILE", doc_home.string()),
-                  g_tm("TELA_MODELS", missing_models.string()), g_cm("COMFYUI_MODELS", (scratch / "comfy_env").string()),
-                  g_c("TELA_CACHE", (scratch / "cache_env").string()), g_gl("TELA_GPU_LIMIT", "80%"),
-                  g_od("TELA_OUTPUT_DIR", (scratch / "out_env").string()), g_crf("TELA_CRF", "19"),
-                  g_pp("TELA_PREVIEW_PROTO", "halfblock"), g_key("TELA_API_KEY", "sk-secret-never-leak");
-              const cli::DoctorReport env_doc = cli::collect_doctor_report(0);
-              for (const char* k : {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_GPU_LIMIT",
-                                    "TELA_OUTPUT_DIR", "TELA_CRF", "TELA_PREVIEW_PROTO"}) {
-                require(env_doc.env_overrides.count(k) == 1, std::string("doctor env_overrides includes ") + k);
-              }
-              require(env_doc.env_overrides.count("TELA_API_KEY") == 0, "doctor never exposes TELA_API_KEY");
-              const std::string env_txt = cli::format_doctor_text(env_doc, false);
-              const std::string env_j = cli::doctor::to_json(env_doc).dump();
-              require(env_txt.find("sk-secret-never-leak") == std::string::npos &&
-                          env_txt.find("TELA_API_KEY") == std::string::npos &&
-                          env_j.find("sk-secret-never-leak") == std::string::npos &&
-                          env_j.find("TELA_API_KEY") == std::string::npos,
-                      "TELA_API_KEY must not leak in doctor text or JSON");
-              require(env_txt.find("(missing)") != std::string::npos &&
-                          env_txt.find("create ~/.tela/models/") != std::string::npos,
-                      "missing TELA_MODELS root shows (missing) and setup hint: " + env_txt);
-            }
-
-            const CliResult hlp_env = run_h3(h3_bin, {"--help"});
-            require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
-                        hlp_env.output.find("TELA_SPILL_DIR") != std::string::npos,
-                    "--help env lists TELA_RAM_BUDGET and TELA_SPILL_DIR");
-          }
+          test_doctor_diagnostics(scratch, h3_bin, argc, argv);
         }
 
         const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";

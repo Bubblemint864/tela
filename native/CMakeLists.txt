@@ -719,7 +719,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
-  tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine)
+  tela_add_test(cpu h3_preview_tae tests/cpu/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/vram_pick.cpp tela_vram)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp tela_core)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/safetensors_prefix_filter.cpp tela_core)
@@ -799,6 +799,7 @@ if(TELA_TESTS)
     stack_headroom
     tokenizer_gemma
     upscaler_cli_and_policy
+    h3_preview_tae
     PROPERTIES LABELS "cpu;mt"
   )
 

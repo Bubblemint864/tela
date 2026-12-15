@@ -324,8 +324,7 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
-  if (!has_option_key(st.policy.global_options, "preview"))
-    st.policy.global_options.insert(st.policy.global_options.begin(), "preview=off");
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -381,8 +380,9 @@ int serve(const ServeConfig& cfg) {
 
   std::thread loader([&] {
     try {
-      std::vector<std::string> open_options{"preview=off", "preload-codecs=on"};
+      std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));

@@ -20,6 +20,20 @@
 namespace tela::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
+enum class PreviewVaeMode : std::uint8_t { auto_, required, explicit_path, off };
+
+struct PreviewVaeSpec {
+  PreviewVaeMode mode = PreviewVaeMode::auto_;
+  std::filesystem::path path;
+  float fps = 0.f;
+  bool operator==(const PreviewVaeSpec&) const = default;
+};
+
+struct PreviewSpec {
+  PreviewMode hud = PreviewMode::auto_;
+  PreviewVaeSpec vae{};
+  bool operator==(const PreviewSpec&) const = default;
+};
 
 struct UpscalerSpec {
   std::filesystem::path checkpoint;
@@ -81,6 +95,7 @@ struct Options {
   std::filesystem::path spill_dir;
   int gpu_limit = 100;
   PreviewMode preview = PreviewMode::auto_;
+  PreviewVaeSpec preview_vae;
   bool is_cache = true;
   bool is_preload_codecs = false;
   bool is_oneshot = false;
@@ -136,6 +151,7 @@ Options parse(std::span<const std::string_view> pairs, Options base = {});
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base = {},
                                bool allow_auto_preset = true,
                                const std::filesystem::path& default_preset = {});
+PreviewSpec parse_preview_spec(std::string_view key, std::string_view value);
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);

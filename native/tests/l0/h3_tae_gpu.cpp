@@ -151,10 +151,29 @@ std::vector<std::uint8_t> oracle_decode_video(const OracleNet& net, const std::v
   return out;
 }
 
-OracleNet build_synth_taeh3(const fs::path& file) {
+OracleNet build_synth_taeh3(const fs::path& file, const fs::path& int8_file = {}) {
   test_synth::StBuilder sb;
+  test_synth::StBuilder sb_i8;
+  const bool write_i8 = !int8_file.empty();
   OracleNet net;
   std::uint64_t seed = 101;
+
+  auto quantize_per_channel = [&](const std::string& w_name, int k, int c, int r, int s, const std::vector<float>& w) {
+    const std::size_t row_elems = std::size_t(c) * std::size_t(r) * std::size_t(s);
+    std::vector<std::int8_t> q(w.size());
+    std::vector<float> scales(static_cast<std::size_t>(k), 0.f);
+    for (int o = 0; o < k; ++o) {
+      const std::size_t base = std::size_t(o) * row_elems;
+      float amax = 0.f;
+      for (std::size_t i = 0; i < row_elems; ++i) amax = std::max(amax, std::fabs(w[base + i]));
+      const float sc = amax > 0.f ? (amax / 127.f) : 1.f;
+      scales[std::size_t(o)] = sc;
+      for (std::size_t i = 0; i < row_elems; ++i)
+        q[base + i] = static_cast<std::int8_t>(std::clamp(int(std::lround(w[base + i] / sc)), -127, 127));
+    }
+    sb_i8.add_i8(w_name, {k, c, r, s}, q);
+    sb_i8.add_f32(w_name + "_scale", {k}, scales);
+  };
 
   auto make_conv = [&](const std::string& w_name, const std::string& b_name, int k, int c, int r, int s, float sc,
                        float bias_off = 0.f) {
@@ -163,11 +182,13 @@ OracleNet build_synth_taeh3(const fs::path& file) {
     for (std::size_t i = 0; i < oc.w.size(); ++i) oc.w[i] = det_weight(seed, i, sc);
     seed += 17;
     sb.add_f16(w_name, {k, c, r, s}, oc.w);
+    if (write_i8) quantize_per_channel(w_name, k, c, r, s, oc.w);
     if (!b_name.empty()) {
       oc.b.resize(k);
       for (int i = 0; i < k; ++i) oc.b[i] = det_weight(seed, i, 0.05f) + bias_off;
       seed += 13;
       sb.add_f16(b_name, {k}, oc.b);
+      if (write_i8) sb_i8.add_f16(b_name, {k}, oc.b);
     }
     return oc;
   };
@@ -188,7 +209,9 @@ OracleNet build_synth_taeh3(const fs::path& file) {
     std::vector<float> full_tg(std::size_t(c * st) * c);
     for (std::size_t i = 0; i < full_tg.size(); ++i) full_tg[i] = det_weight(seed, i, 0.03f);
     seed += 19;
-    sb.add_f16("decoder." + std::to_string(k_tgrow_idx[s]) + ".conv.weight", {c * st, c, 1, 1}, full_tg);
+    const std::string tg_name = "decoder." + std::to_string(k_tgrow_idx[s]) + ".conv.weight";
+    sb.add_f16(tg_name, {c * st, c, 1, 1}, full_tg);
+    if (write_i8) quantize_per_channel(tg_name, c * st, c, 1, 1, full_tg);
     net.tgrow_1x[s] = OracleConv{.k = c, .c = c, .r = 1, .s = 1};
     net.tgrow_1x[s].w.assign(full_tg.begin() + std::ptrdiff_t((st - 1) * c * c), full_tg.end());
     if (st == 2) net.tgrow_2x[s] = OracleConv{.k = c * 2, .c = c, .r = 1, .s = 1, .w = full_tg};
@@ -196,6 +219,7 @@ OracleNet build_synth_taeh3(const fs::path& file) {
   }
   net.head = make_conv("decoder.22.weight", "decoder.22.bias", 12, 64, 3, 3, 0.08f, 0.5f);
   sb.write(file);
+  if (write_i8) sb_i8.write(int8_file);
   return net;
 }
 
@@ -207,10 +231,14 @@ int main() {
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path ckpt = dir / "taeh3.safetensors";
-    const OracleNet net = build_synth_taeh3(ckpt);
+    const fs::path ckpt_i8 = dir / "taeh3_decoder_int8.safetensors";
+    const OracleNet net = build_synth_taeh3(ckpt, ckpt_i8);
 
     auto dec = tela::tae::Decoder::load(ckpt, 0);
     check::require(dec != nullptr, "tae decoder loaded");
+    check::require(tela::tae::Decoder::is_taeh3_file(ckpt_i8), "INT8 taeh3 checkpoint passes is_taeh3_file");
+    auto dec_i8 = tela::tae::Decoder::load(ckpt_i8, 0);
+    check::require(dec_i8 != nullptr, "INT8 tae decoder loaded");
 
     const int vt = 7, h = 2, w = 2;
     std::vector<float> latent(std::size_t(k_latent_c) * vt * h * w);
@@ -301,6 +329,30 @@ int main() {
     for (std::size_t i = 0; i < ref_1x.size(); ++i)
       max_diff = std::max(max_diff, std::abs(int(after_rel.rgb[i]) - int(ref_1x[i])));
     check::require(max_diff <= 2, "decode_video after release_gpu matches oracle");
+
+    // Verify per-channel INT8 + *_scale checkpoint matches FP16 GPU output tightly across full 24 fps decode.
+    {
+      const tela::tae::VideoResult fp16_24 = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get());
+      const std::size_t nbytes = std::size_t(fp16_24.frame_count) * fp16_24.width * fp16_24.height * 3;
+      const std::vector<std::uint8_t> fp16_rgb(fp16_24.rgb, fp16_24.rgb + nbytes);
+
+      const tela::tae::VideoResult i8_24 = dec_i8->decode_video(d_lat, true, vt, h, w, 24.f, stream.get());
+      check::require(i8_24.rgb != nullptr && i8_24.frame_count == fp16_24.frame_count &&
+                         i8_24.width == fp16_24.width && i8_24.height == fp16_24.height,
+                     "INT8 24fps decode output shape matches FP16");
+      int i8_max_diff = 0;
+      double i8_mae = 0.0;
+      for (std::size_t i = 0; i < nbytes; ++i) {
+        const int d = std::abs(int(i8_24.rgb[i]) - int(fp16_rgb[i]));
+        i8_max_diff = std::max(i8_max_diff, d);
+        i8_mae += double(d);
+      }
+      i8_mae /= double(nbytes);
+      check::require(i8_max_diff <= 4 && i8_mae <= 1.0,
+                     "INT8 + *_scale GPU decode matches FP16 tightly (max_diff=" + std::to_string(i8_max_diff) +
+                         ", mae=" + std::to_string(i8_mae) + ")");
+      dec_i8->release_gpu();
+    }
 
     fs::remove_all(dir);
   });

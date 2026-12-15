@@ -1,5 +1,7 @@
 #include "models/h3/options.h"
 
+#include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
@@ -399,39 +401,6 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.has_explicit_image_vae = true;
   } else if (key == "audio-vae") {
     set_path(options.audio_vae, key, value);
-  } else if (key == "preview-tae") {
-    std::string_view spec = value;
-    float parsed_fps = 0.f;
-    if (const std::size_t colon = spec.rfind(':'); colon != std::string_view::npos && colon > 1) {
-      const std::string_view tail = spec.substr(colon + 1);
-      const std::string tail_low = ascii_lower(tail);
-      if (tail_low.starts_with("fps=")) {
-        const std::string_view fps_val = tail.substr(4);
-        const std::string fps_low = ascii_lower(fps_val);
-        if (fps_low.empty() || fps_low == "auto" || fps_low == "full") {
-          parsed_fps = 0.f;
-        } else {
-          const float fps = positive<float>(key, value, fps_val);
-          if (fps > 24.f) fail(key, value, "preview-tae :fps must be in (0, 24]");
-          parsed_fps = fps;
-        }
-        spec = spec.substr(0, colon);
-      }
-    }
-    const std::string low = ascii_lower(spec);
-    if (low == "off" || low == "none" || low == "0" || low == "false") {
-      options.preview_tae.clear();
-      options.preview_fps = 0.f;
-      options.has_explicit_preview_tae = true;
-    } else if (low.empty() || low == "auto") {
-      options.preview_tae = "auto";
-      options.preview_fps = parsed_fps;
-      options.has_explicit_preview_tae = false;
-    } else {
-      set_path(options.preview_tae, key, spec);
-      options.preview_fps = parsed_fps;
-      options.has_explicit_preview_tae = true;
-    }
   } else if (key == "refmod") {
     apply_refmod(options, value, state);
   } else if (key == "dwd-adapter") {
@@ -678,7 +647,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"video-vae-decode", K::model_asset, H::deny, R::none, "vae"},
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
-      {"preview-tae", K::model_asset, H::deny, R::none, "vae_approx"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
@@ -911,12 +879,66 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
 }
 
 std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
-  static constexpr std::string_view k_order[1] = {k_taeh3_file};
+  static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
   if (const auto hit = parse::find_first_file(roots, "vae_approx", k_order); !hit.empty()) return hit;
   return parse::find_first_file(roots, "vae", k_order);
 }
 
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
+std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
+                                          bool allow_download, bool emit_log) {
+  namespace fs = std::filesystem;
+  switch (spec.mode) {
+    case engine::PreviewVaeMode::off: return {};
+    case engine::PreviewVaeMode::auto_: {
+      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
+      if (!allow_download) return {};
+      if (fetch::is_offline()) {
+        if (emit_log) log("preview", "TAEH3 not found locally (offline); using linear preview");
+        return {};
+      }
+      try {
+        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
+      } catch (const std::exception& err) {
+        if (emit_log) log("preview", std::format("TAEH3 preview unavailable ({}); using linear preview", err.what()));
+        return {};
+      }
+    }
+    case engine::PreviewVaeMode::required: {
+      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
+      if (!allow_download) return {};
+      if (fetch::is_offline())
+        throw engine::ValidationError(
+            "preview=vae: TAEH3 not found in vae_approx/ or vae/ and remote downloads are disabled (--offline / "
+            "TELA_OFFLINE=1); download taeh3_decoder_int8.safetensors to $TELA_MODELS/vae_approx/ or use --preview linear",
+            "preview");
+      try {
+        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
+      } catch (const std::exception& err) {
+        throw std::runtime_error(std::format(
+            "preview=vae: failed to download taeh3_decoder_int8.safetensors ({}); place it in "
+            "$TELA_MODELS/vae_approx/ or use --preview linear",
+            err.what()));
+      }
+    }
+    case engine::PreviewVaeMode::explicit_path: {
+      const std::string raw = parse::utf8_from_path(spec.path);
+      if (fetch::is_url(raw)) {
+        if (!allow_download) return {};
+        return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
+      }
+      if (!parse::is_bare_filename(spec.path))
+        return parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", true, emit_log);
+      const fs::path approx = parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", false, emit_log);
+      std::error_code ec;
+      if (fs::exists(approx, ec) && !ec) return approx;
+      return parse::resolve_model(spec.path, "vae", roots, "preview_vae", true, emit_log);
+    }
+  }
+  return {};
+}
+
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log,
+                       bool allow_preview_download) {
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
@@ -936,18 +958,9 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
-  if (opts.preview_tae == "auto") {
-    opts.preview_tae = find_default_preview_tae(roots);
-  } else if (!opts.preview_tae.empty()) {
-    if (!parse::is_bare_filename(opts.preview_tae)) {
-      opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", true, emit_log);
-    } else {
-      const fs::path approx = parse::resolve_model(opts.preview_tae, "vae_approx", roots, "preview_tae", false, emit_log);
-      std::error_code ec;
-      if (fs::exists(approx, ec) && !ec) opts.preview_tae = approx;
-      else opts.preview_tae = parse::resolve_model(opts.preview_tae, "vae", roots, "preview_tae", true, emit_log);
-    }
-  }
+  const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&
+                              opts.preview_vae.mode != engine::PreviewVaeMode::auto_;
+  opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {

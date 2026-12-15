@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/fetch.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -275,11 +276,9 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "preview") {
-    static constexpr std::pair<std::string_view, PreviewMode> k_preview[] = {
-        {"auto", PreviewMode::auto_}, {"", PreviewMode::on}, {"on", PreviewMode::on}, {"1", PreviewMode::on},
-        {"true", PreviewMode::on}, {"off", PreviewMode::off}, {"0", PreviewMode::off}, {"false", PreviewMode::off},
-    };
-    opts.preview = named(norm, value, k_preview, ascii_lower(value));
+    const PreviewSpec spec = parse_preview_spec(norm, value);
+    opts.preview = spec.hud;
+    opts.preview_vae = spec.vae;
     return true;
   }
   if (norm == "residency") { opts.overrides.residency = named(norm, value, gpu::residency_names); return true; }
@@ -554,6 +553,62 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   dedupe_loras(parsed.loras, parsed.auto_preset_lora_count, false);
   apply_env_defaults(parsed);
   return parsed;
+}
+
+PreviewSpec parse_preview_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) return {PreviewMode::on, {PreviewVaeMode::auto_, {}, 0.f}};
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty() || tokens.size() > 2)
+    fail(key, value, "wanted <auto|on|off|linear|vae|path>[:fps=<N>]");
+
+  float parsed_fps = 0.f;
+  const bool has_fps = tokens.size() == 2;
+  if (has_fps) {
+    const std::string_view mod = tokens[1];
+    const std::string mod_low = ascii_lower(mod);
+    if (!mod_low.starts_with("fps="))
+      fail(key, value, "unknown modifier '" + std::string(mod) + "' (expected :fps=<N> or :fps=full)");
+    const std::string_view fps_sv = mod.substr(4);
+    const std::string fps_low = ascii_lower(fps_sv);
+    if (fps_low.empty()) fail(key, value, ":fps value is empty (expected (0, 24] or full)");
+    if (fps_low == "full" || fps_low == "auto") {
+      parsed_fps = 0.f;
+    } else {
+      const float fps = positive<float>(key, value, fps_sv);
+      if (fps > 24.f) fail(key, value, ":fps must be in (0, 24]");
+      parsed_fps = fps;
+    }
+  }
+
+  const std::string_view base = tokens[0];
+  const std::string low = ascii_lower(base);
+  if (low == "auto") return {PreviewMode::auto_, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "on" || low == "1" || low == "true") return {PreviewMode::on, {PreviewVaeMode::auto_, {}, parsed_fps}};
+  if (low == "off" || low == "0" || low == "false" || low == "none") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=" + low);
+    return {PreviewMode::off, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "linear") {
+    if (has_fps) fail(key, value, ":fps is not valid with preview=linear");
+    return {PreviewMode::on, {PreviewVaeMode::off, {}, 0.f}};
+  }
+  if (low == "vae") return {PreviewMode::on, {PreviewVaeMode::required, {}, parsed_fps}};
+
+  const bool is_url = fetch::is_url(base);
+  const bool looks_like_path = is_url || low.ends_with(".safetensors") ||
+                               base.find('/') != std::string_view::npos || base.find('\\') != std::string_view::npos ||
+                               parse::has_drive_prefix(base);
+  if (!looks_like_path)
+    fail(key, value, "must be auto, on, off, linear, vae, or a .safetensors path/URL (optional :fps=<N>)");
+  if (is_url) {
+    try {
+      (void)fetch::parse_url(base);
+    } catch (const std::exception& err) {
+      fail(key, value, err.what());
+    }
+  }
+  return {PreviewMode::on, {PreviewVaeMode::explicit_path, parse::path_from_utf8(base), parsed_fps}};
 }
 
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {

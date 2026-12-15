@@ -109,14 +109,18 @@ std::string query_civitai_json(std::string_view api_url) {
   return std::string(body.begin(), body.end());
 }
 
-void run_curl_download(std::string_view dl_url, std::string_view display_url, ParsedUrl::Host host, const fs::path& part_path) {
+void run_curl_download(std::string_view dl_url, std::string_view display_url, ParsedUrl::Host host,
+                       const fs::path& part_path, int max_time_s = 0) {
   const std::string cfg = build_curl_config(dl_url, host);
   auto run = [&](bool resume) {
     std::vector<std::string> args = {
         k_curl_bin, "-fSL", "--proto", "=https", "--proto-redir", "=https", "-g",
-        "--retry", "3", "--retry-delay", "2", "--connect-timeout", "15", "--progress-bar", "-K", "-",
-        "-o", parse::utf8_from_path(part_path),
+        "--retry", max_time_s > 0 ? "1" : "3", "--retry-delay", "2", "--connect-timeout", "15",
+        "--progress-bar", "-K", "-", "-o", parse::utf8_from_path(part_path),
     };
+    if (max_time_s > 0) {
+      args.insert(args.begin() + 2, {"--max-time", std::to_string(max_time_s)});
+    }
     if (resume) args.insert(args.begin() + 2, {"-C", "-"});
     return os::run_subprocess_stdin(args, cfg.data(), cfg.size());
   };
@@ -291,7 +295,7 @@ void verify_downloaded_file(const fs::path& path, std::string_view filename) {
 }
 
 fs::path resolve_url(std::string_view url, std::string_view folder, std::span<const parse::ModelRoot> roots,
-                     std::string_view role, bool emit_log) {
+                     std::string_view role, bool emit_log, int max_time_s) {
   const ParsedUrl parsed = parse_url(url);
   const fs::path sub = parse::path_from_utf8(folder);
   const bool first_writable = !roots.empty() && !roots.front().dir.empty() &&
@@ -333,7 +337,7 @@ fs::path resolve_url(std::string_view url, std::string_view folder, std::span<co
   const fs::path dst_path = dst_dir / parse::path_from_utf8(filename);
   const fs::path part_path = parse::path_from_utf8(parse::utf8_from_path(dst_path) + ".part");
   log("fetch", "downloading " + filename + " -> " + parse::utf8_from_path(dst_path));
-  run_curl_download(dl_url, url, parsed.host, part_path);
+  run_curl_download(dl_url, url, parsed.host, part_path, max_time_s);
   verify_downloaded_file(part_path, filename);
   if (!sha256_hex.empty()) {
     if (const std::string got = hash_file_sha256(part_path); got != sha256_hex) {

@@ -125,9 +125,54 @@ std::vector<__half> read_tensor_fp16(const Safetensors& st, const std::string& n
   return read_as<__half>(st, name);
 }
 
+std::vector<__half> read_weight_fp16(const Safetensors& st, const std::string& name, int k, int c, int r, int s) {
+  const TensorView& v = st.at(name);
+  if (v.dtype == Dtype::i8) {
+    expect_tensor(st, name, Dtype::i8, {k, c, r, s});
+    const std::string scale_name = name + "_scale";
+    if (!st.has(scale_name))
+      throw std::runtime_error("tae: INT8 weight '" + name + "' is missing scale tensor '" + scale_name + "'");
+    const TensorView& sv = expect_tensor(st, scale_name, Dtype::f32, {k});
+    const std::size_t row_elems = std::size_t(c) * std::size_t(r) * std::size_t(s);
+    const std::size_t total_elems = std::size_t(k) * row_elems;
+    if (v.bytes != total_elems)
+      throw std::runtime_error("tae: INT8 weight '" + name + "' byte size mismatch");
+    if (sv.bytes != std::size_t(k) * sizeof(float))
+      throw std::runtime_error("tae: INT8 scale '" + scale_name + "' byte size mismatch");
+    std::vector<float> scales(static_cast<std::size_t>(k));
+    std::memcpy(scales.data(), sv.data, scales.size() * sizeof(float));
+    for (int o = 0; o < k; ++o) {
+      if (!std::isfinite(scales[std::size_t(o)]))
+        throw std::runtime_error("tae: non-finite scale in '" + scale_name + "'");
+    }
+    const auto* q = reinterpret_cast<const std::int8_t*>(v.data);
+    std::vector<__half> out(total_elems);
+    for (int o = 0; o < k; ++o) {
+      const float sc = scales[std::size_t(o)];
+      const std::size_t base = std::size_t(o) * row_elems;
+      for (std::size_t i = 0; i < row_elems; ++i) out[base + i] = __float2half(float(q[base + i]) * sc);
+    }
+    return out;
+  }
+  expect_float(st, name, {k, c, r, s});
+  return read_as<__half>(st, name);
+}
+
+bool is_valid_tae_weight(const Safetensors& st, std::string_view name, std::int64_t k, std::int64_t c) {
+  if (!st.has(name)) return false;
+  const TensorView& v = st.at(name);
+  if (v.shape.size() != 4 || v.shape[0] != k || v.shape[1] != c) return false;
+  if (is_float_dtype(v.dtype)) return true;
+  if (v.dtype != Dtype::i8) return false;
+  const std::string scale_name = std::string(name) + "_scale";
+  if (!st.has(scale_name)) return false;
+  const TensorView& sv = st.at(scale_name);
+  return sv.dtype == Dtype::f32 && sv.shape.size() == 1 && sv.shape[0] == k;
+}
+
 HostConv load_conv(const Safetensors& st, const std::string& w_name, const std::string& b_name, int k, int c, int r,
                    int s) {
-  HostConv hc{.k = k, .c = c, .r = r, .s = s, .weight = read_tensor_fp16(st, w_name, {k, c, r, s})};
+  HostConv hc{.k = k, .c = c, .r = r, .s = s, .weight = read_weight_fp16(st, w_name, k, c, r, s)};
   if (!b_name.empty()) hc.bias = read_tensor_fp16(st, b_name, {k});
   return hc;
 }
@@ -141,7 +186,7 @@ HostConv slice_tgrow_last(const HostConv& full, int c, int stride) {
 }
 
 HostConv load_head_padded16(const Safetensors& st, const std::string& w_name, const std::string& b_name, int c) {
-  std::vector<__half> raw_w = read_tensor_fp16(st, w_name, {k_head_raw_c, c, 3, 3});
+  std::vector<__half> raw_w = read_weight_fp16(st, w_name, k_head_raw_c, c, 3, 3);
   std::vector<__half> raw_b = read_tensor_fp16(st, b_name, {k_head_raw_c});
   HostConv hc{.k = k_head_pad_c, .c = c, .r = 3, .s = 3};
   hc.weight.assign(std::size_t(k_head_pad_c) * c * 9, __float2half(0.f));
@@ -685,13 +730,9 @@ bool Decoder::is_taeh3_file(const std::filesystem::path& path) {
   if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) return false;
   try {
     const Safetensors st(path);
-    if (!st.has("decoder.1.weight") || !st.has("decoder.22.weight") || !st.has("decoder.13.conv.weight")) return false;
-    const TensorView& stem = st.at("decoder.1.weight");
-    const TensorView& head = st.at("decoder.22.weight");
-    const TensorView& tg = st.at("decoder.13.conv.weight");
-    return stem.shape.size() == 4 && stem.shape[0] == 256 && stem.shape[1] == k_latent_c &&
-           head.shape.size() == 4 && head.shape[0] == k_head_raw_c && head.shape[1] == 64 &&
-           tg.shape.size() == 4 && tg.shape[0] == 256 && tg.shape[1] == 128;
+    return is_valid_tae_weight(st, "decoder.1.weight", 256, k_latent_c) &&
+           is_valid_tae_weight(st, "decoder.22.weight", k_head_raw_c, 64) &&
+           is_valid_tae_weight(st, "decoder.13.conv.weight", 256, 128);
   } catch (const std::exception&) {
     return false;
   }
