@@ -112,7 +112,7 @@ class Process {
   void write_all(const void* data, std::size_t bytes) const;
   void close_stdin() noexcept;
   std::vector<std::uint8_t> read_all(int timeout_ms = 0) const;
-  int finish(int timeout_ms = 0);
+  int finish(int timeout_ms = 0, const std::atomic<bool>* cancel = nullptr);
 
  private:
   std::string name_;
@@ -255,7 +255,8 @@ std::uint64_t process_id() noexcept;
 bool is_process_alive(std::uint64_t pid) noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 
-int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes,
+                         const std::atomic<bool>* cancel = nullptr);
 
 }
 

@@ -138,19 +138,29 @@ class AsyncPreviewFetch {
   template <class Fn>
   void start(Fn&& fn) {
     reset();
+    stop_.store(false, std::memory_order_release);
     state_.store(State::pending, std::memory_order_release);
-    worker_ = std::thread([this, task = std::forward<Fn>(fn)]() mutable noexcept {
-      try {
-        result_ = task();
-        state_.store(result_.empty() ? State::failed : State::ready, std::memory_order_release);
-      } catch (const std::exception& err) {
-        error_ = err.what();
-        state_.store(State::failed, std::memory_order_release);
-      } catch (...) {
-        error_ = "unknown error";
-        state_.store(State::failed, std::memory_order_release);
-      }
-    });
+    try {
+      worker_ = std::thread([this, task = std::forward<Fn>(fn)]() mutable {
+        try {
+          result_ = task(stop_);
+          state_.store(result_.empty() ? State::failed : State::ready, std::memory_order_release);
+        } catch (const std::exception& err) {
+          try {
+            error_ = err.what();
+          } catch (...) {}
+          state_.store(State::failed, std::memory_order_release);
+        } catch (...) {
+          try {
+            error_ = "unknown error";
+          } catch (...) {}
+          state_.store(State::failed, std::memory_order_release);
+        }
+      });
+    } catch (...) {
+      state_.store(State::idle, std::memory_order_release);
+      throw;
+    }
   }
 
   bool is_active() const noexcept { return state_.load(std::memory_order_acquire) != State::idle; }
@@ -172,7 +182,10 @@ class AsyncPreviewFetch {
   }
 
   void reset() noexcept {
-    if (worker_.joinable()) worker_.join();
+    stop_.store(true, std::memory_order_release);
+    try {
+      if (worker_.joinable()) worker_.join();
+    } catch (...) {}
     result_.clear();
     error_.clear();
     state_.store(State::idle, std::memory_order_release);
@@ -182,6 +195,7 @@ class AsyncPreviewFetch {
   enum class State : std::uint8_t { idle, pending, ready, failed };
   static_assert(std::atomic<State>::is_always_lock_free);
   std::atomic<State> state_{State::idle};
+  std::atomic<bool> stop_{false};
   std::filesystem::path result_;
   std::string error_;
   std::thread worker_;

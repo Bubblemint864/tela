@@ -889,20 +889,7 @@ std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, st
   namespace fs = std::filesystem;
   switch (spec.mode) {
     case engine::PreviewVaeMode::off: return {};
-    case engine::PreviewVaeMode::auto_: {
-      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
-      if (!allow_download) return {};
-      if (fetch::is_offline()) {
-        if (emit_log) log("preview", "TAEH3 not found locally (offline); using linear preview");
-        return {};
-      }
-      try {
-        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
-      } catch (const std::exception& err) {
-        if (emit_log) log("preview", std::format("TAEH3 preview unavailable ({}); using linear preview", err.what()));
-        return {};
-      }
-    }
+    case engine::PreviewVaeMode::auto_: return find_default_preview_tae(roots);
     case engine::PreviewVaeMode::required: {
       if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
       if (!allow_download) return {};

@@ -746,6 +746,7 @@ void PreviewHud::on_step_ready_host(const StepReady& r) {
       slot_busy_[std::size_t(r.buf_idx)] = false;
       active_buf_ = r.buf_idx;
       has_latent_ = latent_dirty_ = true;
+      has_decoded_rgb_ = false;
       latent_h_ = r.video_h;
       latent_w_ = r.video_w;
       latent_frames_ = r.num_frames;

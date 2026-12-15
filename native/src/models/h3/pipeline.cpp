@@ -646,6 +646,9 @@ class H3Pipeline final : public engine::Pipeline {
       preview_tae_view_ = {};
       start_auto_preview_fetch(s.relay.fn != nullptr, s.eff_pack.is_lock_video);
     }
+    ScopeGuard cancel_preview_fetch{[&] {
+      if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) preview_fetch_.reset();
+    }};
 
     {
       perf::Range nvtx_encode("encode");
@@ -1121,14 +1124,17 @@ class H3Pipeline final : public engine::Pipeline {
         options_.preview_vae.mode != engine::PreviewVaeMode::auto_ || !options_.preview_vae.path.empty() ||
         preview_tae_ || preview_tae_failed_ || preview_fetch_.is_active())
       return;
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) return;
     if (fetch::is_offline()) {
       log("preview", "TAEH3 not found locally (offline); using linear preview");
       preview_tae_failed_ = true;
       return;
     }
     auto roots = parse::model_search_roots(options_.has_explicit_models ? options_.models : fs::path{});
-    preview_fetch_.start([roots = std::move(roots)]() {
-      return fetch::resolve_url(model::k_taeh3_url, "vae_approx", roots, "preview_vae", true, 30);
+    preview_fetch_.start([roots = std::move(roots)](const std::atomic<bool>& stop) {
+      if (stop.load(std::memory_order_acquire)) return fs::path{};
+      const fetch::ScopedOffline allow_online(false);
+      return fetch::resolve_url(model::k_taeh3_url, "vae_approx", roots, "preview_vae", true, 30, &stop);
     });
   }
 

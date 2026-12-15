@@ -1,6 +1,7 @@
 #include "check.h"
 #include "cli.h"
 #include "core/fetch.h"
+#include "core/os.h"
 #include "models/h3/options.h"
 #include "models/h3/tae.h"
 #include "render_spec.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -121,6 +124,10 @@ int main() {
       require(def.preview_vae.path.empty(), "default preview VAE path must be empty");
       require(def.preview_vae.fps == 0.f, "default preview VAE fps must be 0 (full)");
 
+      const model::Options empty_on = parse_opts({"preview="});
+      require(empty_on.preview == PM::on && empty_on.preview_vae.mode == VM::auto_ && empty_on.preview_vae.fps == 0.f,
+              "preview= empty value forces HUD on with auto VAE");
+
       const model::Options auto_fps = parse_opts({"preview=auto:fps=12"});
       require(auto_fps.preview == PM::auto_ && auto_fps.preview_vae.mode == VM::auto_ &&
                   auto_fps.preview_vae.fps == 12.f,
@@ -187,14 +194,21 @@ int main() {
                   url_fps.preview_vae.fps == 12.f,
               "huggingface URL with :fps=12");
 
+      const model::Options hf_fps = parse_opts({"preview=hf://sfumato-ai/TAEH3/taeh3_decoder_int8.safetensors:fps=12"});
+      require(hf_fps.preview == PM::on && hf_fps.preview_vae.mode == VM::explicit_path &&
+                  hf_fps.preview_vae.path == "hf://sfumato-ai/TAEH3/taeh3_decoder_int8.safetensors" &&
+                  hf_fps.preview_vae.fps == 12.f,
+              "hf:// URL with :fps=12");
+
       // Overriding clears prior fps/path atomically.
       const model::Options ov = parse_opts({"preview=vae:fps=6", "preview=linear"});
       require(ov.preview == PM::on && ov.preview_vae.mode == VM::off && ov.preview_vae.fps == 0.f,
               "override resets prior preview_vae state");
 
       // Rejections.
-      for (const char* bad : {"preview=auto:fps=0", "preview=auto:fps=-5", "preview=auto:fps=30", "preview=vae:fps=25",
-                              "preview=auto:fps=", "preview=auto:fps=abc", "preview=auto:bogus",
+      for (const char* bad : {"preview=auto:fps=0", "preview=auto:fps=-5", "preview=auto:fps=24.1",
+                              "preview=auto:fps=30", "preview=auto:fps=NaN", "preview=auto:fps=inf",
+                              "preview=vae:fps=25", "preview=auto:fps=", "preview=auto:fps=abc", "preview=auto:bogus",
                               "preview=auto:fps=12:fps=6", "preview=off:fps=12", "preview=none:fps=6",
                               "preview=linear:fps=12", "preview=bogus",
                               "preview=http://huggingface.co/a/b/resolve/main/taeh3.safetensors",
@@ -259,7 +273,7 @@ int main() {
         const engine::PreviewVaeSpec url_spec{VM::explicit_path, parse::path_from_utf8(model::k_taeh3_url), 0.f};
 
         require(model::resolve_preview_vae(auto_spec, roots, true, false).empty(),
-                "offline auto falls back cleanly to linear preview");
+                "missing local auto returns empty (async fetch handled in pipeline)");
         require(model::resolve_preview_vae(off_spec, roots, true, false).empty(), "linear/off returns empty");
         const std::string req_err =
             check::error_of([&] { (void)model::resolve_preview_vae(req_spec, roots, true, false); });
@@ -355,7 +369,7 @@ int main() {
 
         model::AsyncPreviewFetch af;
         require(!af.is_active() && !af.is_done(), "initial AsyncPreviewFetch is idle");
-        af.start([&, release_f]() -> fs::path {
+        af.start([&, release_f](const std::atomic<bool>&) -> fs::path {
           started.set_value();
           release_f.wait();
           finished.set_value();
@@ -382,7 +396,7 @@ int main() {
         std::promise<void> done_p;
         auto done_f = done_p.get_future();
         model::AsyncPreviewFetch af;
-        af.start([&]() -> fs::path {
+        af.start([&](const std::atomic<bool>&) -> fs::path {
           done_p.set_value();
           throw std::runtime_error("simulated offline curl error");
         });
@@ -395,21 +409,55 @@ int main() {
                 "failed fetch returns empty path and error message");
       }
 
-      // 4c. Early destruction while worker is still running joins cleanly (zero use-after-free).
+      // 4c. Early destruction / reset sets stop token and interrupts worker promptly (zero use-after-free).
       {
-        std::atomic<bool> worker_ran{false};
+        std::atomic<bool> saw_stop{false};
         std::promise<void> started;
         auto started_f = started.get_future();
+        const auto t0 = std::chrono::steady_clock::now();
         {
           model::AsyncPreviewFetch af;
-          af.start([&]() -> fs::path {
+          af.start([&](const std::atomic<bool>& stop) -> fs::path {
             started.set_value();
-            worker_ran.store(true, std::memory_order_release);
-            return fs::path("/tmp/unused.safetensors");
+            while (!stop.load(std::memory_order_acquire)) std::this_thread::yield();
+            saw_stop.store(true, std::memory_order_release);
+            return {};
           });
           started_f.wait();
+          af.reset();
         }
-        require(worker_ran.load(std::memory_order_acquire), "destructor joined in-flight worker cleanly");
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        require(saw_stop.load(std::memory_order_acquire), "reset() signaled stop token and joined worker cleanly");
+        require(elapsed_ms < 2000, "reset() interrupted worker promptly without stalling");
+      }
+
+      // 4d. Interruptible subprocess cancel via AsyncPreviewFetch::reset() kills child promptly.
+      {
+        std::atomic<bool> pre_cancel{true};
+        require(os::run_subprocess_stdin({"nonexistent_cmd_never_spawned"}, nullptr, 0, &pre_cancel) == -1,
+                "pre-cancelled run_subprocess_stdin returns -1 without spawning");
+#ifndef _WIN32
+        std::promise<void> started;
+        auto started_f = started.get_future();
+        const auto t0 = std::chrono::steady_clock::now();
+        int exit_code = 0;
+        {
+          model::AsyncPreviewFetch af;
+          af.start([&](const std::atomic<bool>& stop) -> fs::path {
+            os::Process proc({"sleep", "30"}, true, false);
+            started.set_value();
+            exit_code = proc.finish(0, &stop);
+            return {};
+          });
+          started_f.wait();
+          af.reset();
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        require(exit_code == -1, "cancelled subprocess returns -1");
+        require(elapsed_ms < 2000, "cancelled subprocess killed & reaped promptly");
+#endif
       }
     }
   });
