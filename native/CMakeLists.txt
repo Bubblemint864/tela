@@ -423,15 +423,37 @@ target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="$
 tela_apply_warnings(tela_ideogram4)
 
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
-set(_tela_cg_ext "")
+set(_tela_cg_libs "")
+set(_tela_cg_dlls "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
-  if(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}")
+  if(WIN32 AND _cg_cand AND EXISTS "${_cg_cand}/lib/avformat.lib" AND EXISTS "${_cg_cand}/lib/avcodec.lib" AND EXISTS "${_cg_cand}/lib/avutil.lib")
     set(_tela_cg_dir "${_cg_cand}")
-    set(_tela_cg_ext "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/avformat.lib"
+      "${_cg_cand}/lib/avcodec.lib"
+      "${_cg_cand}/lib/avutil.lib"
+    )
+    file(GLOB _tela_cg_dlls
+      "${_cg_cand}/bin/avformat-*.dll"
+      "${_cg_cand}/bin/avcodec-*.dll"
+      "${_cg_cand}/bin/avutil-*.dll"
+    )
+    break()
+  elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}" AND EXISTS "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_tela_cg_dir "${_cg_cand}")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}"
+      "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}"
+      "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    )
     break()
   elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
     set(_tela_cg_dir "${_cg_cand}")
-    set(_tela_cg_ext ".a")
+    set(_tela_cg_libs
+      "${_cg_cand}/lib/libavformat.a"
+      "${_cg_cand}/lib/libavcodec.a"
+      "${_cg_cand}/lib/libavutil.a"
+    )
     break()
   endif()
 endforeach()
@@ -457,16 +479,15 @@ target_compile_definitions(tela_h3_pipeline PRIVATE TELA_STATIC TELA_ASSETS_DIR=
 if(_tela_cg_dir)
   target_include_directories(tela_h3_pipeline SYSTEM PRIVATE "${_tela_cg_dir}/include")
   target_compile_definitions(tela_h3_pipeline PRIVATE TELA_HAVE_CODEC_GAZER=1)
-  target_link_libraries(tela_h3_pipeline PUBLIC
-    "${_tela_cg_dir}/lib/libavformat${_tela_cg_ext}"
-    "${_tela_cg_dir}/lib/libavcodec${_tela_cg_ext}"
-    "${_tela_cg_dir}/lib/libavutil${_tela_cg_ext}"
-  )
+  target_link_libraries(tela_h3_pipeline PUBLIC ${_tela_cg_libs})
   if(UNIX)
     target_link_libraries(tela_h3_pipeline PUBLIC m pthread)
   elseif(WIN32)
     # libavutil's av_get_random_seed() calls the Windows BCrypt API.
     target_link_libraries(tela_h3_pipeline PUBLIC bcrypt)
+    if(_tela_cg_dlls)
+      file(COPY ${_tela_cg_dlls} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
   endif()
 endif()
 tela_apply_warnings(tela_h3_pipeline)

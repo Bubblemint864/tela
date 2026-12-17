@@ -373,6 +373,26 @@ jobs:
         with:
           arch: x64
 
+      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1, Windows)
+        id: cache-codec-gazer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/codec_gazer
+          key: codec-gazer-windows-msvc-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
+
+      - name: Build CodecOPSD codec gazer (cache miss, Windows)
+        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          MSYSTEM: MSYS
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prefix = ($env:RUNNER_TEMP -replace '\\', '/') + "/codec_gazer"
+          & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
+          if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
+
       - name: Restore ccache (Windows)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -394,6 +414,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
@@ -406,8 +427,10 @@ jobs:
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
           cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
 
-      - name: Run CPU tests (zero skips allowed)
+      - name: Run CPU tests (zero skips allowed, codec gazer required)
         shell: bash
+        env:
+          H3_REQUIRE_CODEC_GAZER: "1"
         run: |
           set -euo pipefail
           PY=$(command -v python3 || command -v python)
