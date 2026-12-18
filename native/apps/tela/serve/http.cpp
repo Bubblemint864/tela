@@ -349,6 +349,7 @@ int serve(const ServeConfig& cfg) {
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
   backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
+  backend.strict_fastpath = serves_strict_fastpath(st.policy.global_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m; engine::ModelSpec def_s{};
     { std::lock_guard<std::mutex> lk(meta_mu); def_m = active_model; def_s = startup_spec; }

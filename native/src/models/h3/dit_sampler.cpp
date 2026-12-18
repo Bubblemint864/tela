@@ -1236,6 +1236,12 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
     if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
   }
+  if (has_dwd && dwd_video_rows > 0) {
+    dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
+    Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
+    dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
+    dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
+  }
   const coarse::Branch main_branch{&request, &request.layout, b.rope, &model.plan, b.plan_state,
                                      b.ranges, b.range_count, b.row_mod, b.row_mod_stride};
   const coarse::Branch uncond_branch{&cfg.req, &request.layout_uncond, cfg.rope, &cfg.plan, cfg.plan_state,
@@ -1259,14 +1265,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       prev_no_kf = cur_no_kf;
     }
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-    const DwdCapture* cap_ptr = nullptr;
-    if (allow_dwd && has_dwd && dwd_video_rows > 0) {
-      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
-      Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
-      dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-      dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
-      cap_ptr = &dwd_capture;
-    }
+    const DwdCapture* cap_ptr = (allow_dwd && has_dwd && dwd_video_rows > 0) ? &dwd_capture : nullptr;
     std::optional<LiteCaPass> lc_cond;
     if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,

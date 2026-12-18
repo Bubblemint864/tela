@@ -171,6 +171,169 @@ def test_unchecked_cuda_and_null_host_func() -> None:
         assert [f.line for f in null_stream] == [7, 8], f"expected null_stream [7, 8], got {null_stream}"
 
 
+def test_model_fastpath_contract_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_fastpath_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "native/src/models/badfam/dit.h",
+            "\n".join(
+                [
+                    "namespace tela::models::badfam {",
+                    "struct BadDit {",
+                    "  Arena scratch_;",
+                    "};",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "native/src/models/badfam/dit.cpp",
+            "\n".join(
+                [
+                    "struct HelperCtor {",
+                    "  std::vector<float> v;",
+                    "  Arena arena;",
+                    "  HelperCtor() : v(8) {",
+                    "    arena.resize(1024);",
+                    "    CUDA_CHECK(cudaMemcpyAsync(dst, v.data(), 32, cudaMemcpyHostToDevice, s));",
+                    "  }",
+                    "};",
+                    "void BadDit::prepare_step(std::size_t n, cudaStream_t s) {",
+                    "  scratch_.resize(n);",
+                    "  std::vector<int> init_v(4);",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, init_v.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                    "void BadDit::forward(int step, const StepParams& p, cudaStream_t s) {",
+                    "  scratch_.resize(4096);",
+                    "  scratch_.try_resize(8192);",
+                    "  cuda::DeviceBuf tmp(1024);",
+                    "  std::vector<float> host_vec(16);",
+                    "  host_vec.resize(32);",
+                    "  std::array<float, 4> host_arr{};",
+                    "  const auto host_auto = build_sin(step);",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_vec.data(), 64, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_arr.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_auto.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &step, step < 2 ? 4 : 8, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &p.range, 12, cudaMemcpyHostToDevice, s));",
+                    "  const std::byte* pinned_stage = pin_->data();",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, pinned_stage, 64, cudaMemcpyHostToDevice, s));",
+                    '  perf::state().note("pageable_h2d", "explicit fallback");',
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_arr.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                    "void BadDit::run_denoise_loop(int steps) {",
+                    "  scratch_.resize(2048);",
+                    "  auto eval_step = [&]() {",
+                    "    scratch_.resize(4096);",
+                    "  };",
+                    "  for (int i = 0; i < steps; ++i) {",
+                    "    scratch_.resize(1024);",
+                    "    eval_step();",
+                    "  }",
+                    "}",
+                    "void BadDit::run_eager(int step) {",
+                    "  graphs_enabled_ = false;",
+                    "}",
+                    "void BadDit::evaluate_silent(bool ok) {",
+                    "  if (!ok) graphs_enabled_ = false;",
+                    "  const bool allow_graph = ok;",
+                    "  if (!allow_graph) {",
+                    "    run_eager(0);",
+                    "  }",
+                    "  capture_or_replay(0);",
+                    "}",
+                    "void BadDit::evaluate_noted(bool ok) {",
+                    "  const bool allow_graph = ok;",
+                    "  if (!allow_graph) {",
+                    "    perf::state().record_graph_off(perf::k_off_user);",
+                    "    run_eager(0);",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        # Weights files and stage orchestrators are excluded from hot-arena-resize
+        write_case(
+            root,
+            "native/src/models/badfam/dit_weights.cpp",
+            "\n".join(
+                [
+                    "void upload_bad(Arena& a, cudaStream_t s) {",
+                    "  a.resize(4096);",
+                    "  std::vector<float> w(16);",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, w.data(), 64, cudaMemcpyHostToDevice, s));",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "native/src/models/badfam/pipeline.cpp",
+            "\n".join(
+                [
+                    "void BadPipeline::render(Arena& stage, cudaStream_t s) {",
+                    "  stage.resize(4096);",
+                    "  std::vector<float> cold(8);",
+                    "  {",
+                    "    gpu::StreamSyncGuard sg(s);",
+                    "    CUDA_CHECK(cudaMemcpyAsync(dst, cold.data(), 32, cudaMemcpyHostToDevice, s));",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        # Fail-closed coverage: brand-new model file name is scanned automatically.
+        write_case(
+            root,
+            "native/src/models/newfam/stepper.cpp",
+            "\n".join(
+                [
+                    "void step_once(cudaStream_t s) {",
+                    "  std::array<float, 4> tmp{};",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, tmp.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+
+        assert sorted(by_rule.get("hot-arena-resize", [])) == [
+            ("native/src/models/badfam/dit.cpp", 15),
+            ("native/src/models/badfam/dit.cpp", 16),
+            ("native/src/models/badfam/dit.cpp", 17),
+            ("native/src/models/badfam/dit.cpp", 35),
+            ("native/src/models/badfam/dit.cpp", 38),
+        ], f"hot-arena-resize mismatch: {by_rule}"
+        assert by_rule.get("hot-stack-h2d") == [
+            ("native/src/models/badfam/dit.cpp", 22),
+            ("native/src/models/badfam/dit.cpp", 23),
+            ("native/src/models/badfam/dit.cpp", 24),
+            ("native/src/models/badfam/dit.cpp", 25),
+            ("native/src/models/badfam/dit.cpp", 26),
+            ("native/src/models/newfam/stepper.cpp", 3),
+        ], f"hot-stack-h2d mismatch: {by_rule}"
+        assert by_rule.get("silent-graph-disable") == [
+            ("native/src/models/badfam/dit.cpp", 46),
+            ("native/src/models/badfam/dit.cpp", 48),
+        ], f"silent-graph-disable mismatch: {by_rule}"
+
+
+def test_cli_root_flag() -> None:
+    rc = perf_lint.main(["--root", str(perf_lint.ROOT), "--strict"])
+    assert rc == 0, f"perf_lint --root failed with rc={rc}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -191,9 +354,11 @@ def main() -> int:
     test_comment_and_string_masking_bypasses_fixed()
     test_hot_sync_memcpy_and_memset()
     test_unchecked_cuda_and_null_host_func()
+    test_model_fastpath_contract_rules()
+    test_cli_root_flag()
     test_empty_tree_fails_closed()
     test_live_repo_clean_and_counts_all_families()
-    print("PASS test_perf_lint (8/8)")
+    print("PASS test_perf_lint (10/10)")
     return 0
 
 
